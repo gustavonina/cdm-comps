@@ -165,3 +165,14 @@ select.bc-input { appearance: auto; }
 
 .bc-copybtn{width:auto;gap:8px;padding:0 14px;font:inherit;font-weight:600;font-size:15px}
 .bc-copybtn{height:34px;min-height:34px;margin:-3px 0;gap:6px;padding:0 10px;font-size:13px;border-radius:10px}
+
+/* TEXT SCALE: caption 12 / small 14 / body 16 / emphasis 18 / value 22 / title 26 */
+.file-card { font-size: 16px; line-height: 1.4; }
+.bc-input, .bc-textarea, .bc-btn, .bc-chip, select.bc-input { font-size: 16px; }
+.bc-thead, .bc-ghead, .bc-gc, .bc-photo figcaption, .bc-athrow .bc-now .bc-muted, .bc-thumb-empty { font-size: 12px; }
+.bc-muted, .bc-livebar, .bc-mark-att, .bc-now2, .bc-banner, .bc-chip-sm, .bc-copybtn, .bc-three .bc-btn, .bc-run .bc-athrow .bc-now .bc-muted { font-size: 14px; }
+.bc-h { font-size: 12px; }
+.bc-compname, .bc-curb { font-size: 18px; }
+.bc-athrow .bc-now b, .bc-now b, .bc-mark-n, .bc-step { font-size: 22px; }
+.bc-run .bc-athrow .bc-now b { font-size: 34px; }
+
