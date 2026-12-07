@@ -48,7 +48,7 @@ export function ResultsGrid(props: {
     const find = (a: string, b: string) => props.results.find((r) => r.athlete_id === a && r.boulder_id === b);
     return (
         <div className="bc-grid-wrap">
-            <div className="bc-grid" style={{ gridTemplateColumns: 'minmax(54px, 1.3fr) repeat(' + props.boulders.length + ', minmax(0, 1fr))' }}>
+            <div className="bc-grid" style={{ gridTemplateColumns: 'minmax(64px, 1.4fr) repeat(' + props.boulders.length + ', minmax(0, 1fr))' }}>
                 <span className="bc-gc bc-ghead" />
                 {props.boulders.map((b, i) => <span className="bc-gc bc-ghead" key={b.id}>B{i + 1}</span>)}
                 {props.athletes.map((a) => (

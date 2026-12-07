@@ -176,3 +176,8 @@ select.bc-input { appearance: auto; }
 .bc-athrow .bc-now b, .bc-now b, .bc-mark-n, .bc-step { font-size: 22px; }
 .bc-run .bc-athrow .bc-now b { font-size: 34px; }
 
+
+/* Athlete names: one size in Standings and Boulder by boulder; centered cell marks. */
+.bc-name, .bc-gname { font-size: 15px; font-weight: 600; }
+.bc-thead .bc-name { font-size: 12px; font-weight: 400; }
+.bc-gc.bc-gcell { display: flex; align-items: center; justify-content: center; padding: 0; line-height: 1; font-size: 14px; }
