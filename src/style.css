@@ -128,7 +128,7 @@ select.bc-input { appearance: auto; }
 .bc-card { padding: 14px 10px; }
 .bc-tabs, .bc-livetabs { margin: 0; }
 .bc-compname { padding: 2px 2px; }
-@media (min-width: 768px) { .file-card.file-card { padding-left: 16px; padding-right: 16px; } .bc-card { padding: 16px; } }
+@media (min-width: 768px) { .file-card.file-card.file-card { padding-left: 16px; padding-right: 16px; } .bc-card { padding: 16px; } }
 
 /* Smaller gaps between cards. */
 .file-card.file-card { gap: 12px; }
