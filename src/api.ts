@@ -2,11 +2,28 @@
 export const SB = 'https://lvdztkzojytvedkmhpoy.supabase.co';
 const KEY = 'sb_publishable_24oiUrYZLay0FMrT3RS2uA_lBHwdeBd';
 const BUCKET = 'boulder-images';
-export const APP_URL = 'https://files.instinct.com/tdcofry289nt-cdm-comps';
+export const APP_URL = 'https://gustavonina.github.io/cdm-comps/';
 
-export type Athlete = { id: string; name: string; order_index: number };
+export type Athlete = { id: string; name: string; order_index: number; person_id?: string | null; bib?: number | null; comp_id?: string };
+export type Person = { id: string; name: string; first_name: string; last_name: string };
+export const splitName = (full: string) => { const w = full.trim().split(/\s+/).filter(Boolean); if (w.length < 2) return { first_name: w[0] || '', last_name: '' }; return { first_name: w.slice(0, -1).join(' '), last_name: w[w.length - 1] }; };
+export const joinName = (f: string, l: string) => (f.trim() + ' ' + l.trim()).trim();
+export type PersonPriv = { person_id: string; gender: string | null; birth_year: number | null; club: string | null };
+// Age class rule: age = season year minus birth year. U9 = 8 and under, U11 = 9-10, U13 = 11-12, U15 = 13-14, U17 = 15-16, U19 = 17-18.
+export const classBand = (cat: string) => { const m = /^U(\d+) (M|F|Mixed)$/.exec(cat); if (!m) return null; const n = parseInt(m[1], 10); return { lo: n === 9 ? 0 : n - 2, hi: n - 1, g: m[2] }; };
+export const fitsClass = (cat: string, gender: string | null | undefined, year: number | null | undefined, season: number) => {
+    const b = classBand(cat); if (!b || !gender || !year) return false;
+    const age = season - year; return age >= b.lo && age <= b.hi && (b.g === 'Mixed' || b.g === gender);
+};
+export type Entry = { id: string; person_id: string | null; comp_id: string; comps?: { name: string; category: string; created_at: string } | null };
+export type Group = { id: string; name: string };
+export type GroupMember = { group_id: string; person_id: string };
+export const norm = (t: string) => t.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/\s+/g, ' ').trim();
 export type Boulder = { id: string; name: string; image_path: string | null; order_index: number };
-export type Comp = { id: string; name: string; category: string; round: string; is_active: boolean; created_at: string; round_seconds: number };
+export type Comp = { id: string; name: string; category: string; round: string; is_active: boolean; created_at: string; round_seconds: number; event_id?: string | null; hidden?: boolean; n_athletes?: number; ev_status?: string; ev_hidden?: boolean; ev_season?: number | null };
+// Results and competition history never show setup or hidden entries.
+export const isPublicComp = (c: Comp) => !c.hidden && !c.ev_hidden && (!c.event_id || c.ev_status === 'live' || c.ev_status === 'past');
+export const seasonOf = (c: { ev_season?: number | null; created_at: string }) => c.ev_season || new Date(c.created_at).getFullYear();
 export type Result = {
     id?: string;
     comp_id?: string;
@@ -51,13 +68,137 @@ async function request(path: string, opts: { method?: string; body?: unknown; pi
 const cf = (compId: string) => '&comp_id=eq.' + encodeURIComponent(compId);
 
 export const db = {
-    comps: () => request('comps?select=id,name,category,round,is_active,created_at,round_seconds&order=created_at.asc') as Promise<Comp[]>,
-    athletes: (compId: string) => request('athletes?select=id,name,order_index&order=order_index.asc' + cf(compId)) as Promise<Athlete[]>,
-    boulders: (compId: string) => request('boulders?select=id,name,image_path,order_index&order=order_index.asc' + cf(compId)) as Promise<Boulder[]>,
+    comps: async () => {
+        try {
+            const rows = (await request('comps?select=id,name,category,round,is_active,created_at,round_seconds,event_id,hidden,athletes(count),events(status,hidden,season_year)&order=created_at.asc')) as (Comp & { athletes?: { count: number }[]; events?: { status?: string; hidden?: boolean; season_year?: number | null } | null })[];
+            return rows.map((r) => { const { athletes, events, ...c } = r; return { ...c, n_athletes: athletes && athletes[0] ? athletes[0].count : 0, ev_status: events ? events.status : undefined, ev_hidden: events ? !!events.hidden : false, ev_season: events ? events.season_year || null : null } as Comp; });
+        } catch {
+            try {
+                const rows = (await request('comps?select=id,name,category,round,is_active,created_at,round_seconds,event_id,hidden,athletes(count)&order=created_at.asc')) as (Comp & { athletes?: { count: number }[] })[];
+                return rows.map((r) => { const { athletes, ...c } = r; return { ...c, n_athletes: athletes && athletes[0] ? athletes[0].count : 0 } as Comp; });
+            } catch {
+                return (await request('comps?select=id,name,category,round,is_active,created_at,round_seconds&order=created_at.asc')) as Comp[];
+            }
+        }
+    },
+    athletes: async (compId: string) => {
+        try {
+            return (await request('athletes?select=id,name,order_index,person_id,bib&order=order_index.asc' + cf(compId))) as Athlete[];
+        } catch {
+            return (await request('athletes?select=id,name,order_index,person_id&order=order_index.asc' + cf(compId))) as Athlete[];
+        }
+    },
+    eventAthletes: async (compIds: string[]) => {
+        if (!compIds.length) return [] as Athlete[];
+        try {
+            return (await request('athletes?select=id,name,order_index,person_id,bib,comp_id&order=order_index.asc&comp_id=in.(' + compIds.join(',') + ')')) as Athlete[];
+        } catch {
+            return [] as Athlete[];
+        }
+    },
+    assignBibs: async (updates: { id: string; bib: number }[], pin: string) => {
+        for (const u of updates) await request('athletes?id=eq.' + u.id, { method: 'PATCH', body: { bib: u.bib }, pin });
+    },
+    people: () => request('people?select=id,name,first_name,last_name&order=name.asc') as Promise<Person[]>,
+    peopleEntries: () => request('athletes?select=id,person_id,comp_id,comps(name,category,created_at)&order=created_at.asc') as Promise<Entry[]>,
+    entriesFor: (personId: string) => request('athletes?select=id,person_id,comp_id&person_id=eq.' + personId) as Promise<Entry[]>,
+    person: (id: string) => request('people?select=id,name,first_name,last_name&id=eq.' + id) as Promise<Person[]>,
+    setSeasonYear: (eventId: string, year: number, pin: string) => request('events?id=eq.' + eventId, { method: 'PATCH', body: { season_year: year }, pin }),
+    createPerson: (first: string, last: string, pin: string) => request('people', { method: 'POST', body: { name: joinName(first, last), first_name: first.trim(), last_name: last.trim() }, pin, prefer: 'return=representation' }) as Promise<Person[]>,
+    peoplePriv: (pin: string) => request('people_private?select=person_id,gender,birth_year,club', { pin }) as Promise<PersonPriv[]>,
+    groups: (pin: string) => request('groups?select=id,name&order=name.asc', { pin }) as Promise<Group[]>,
+    groupMembers: (pin: string) => request('group_members?select=group_id,person_id', { pin }) as Promise<GroupMember[]>,
+    createGroup: (name: string, pin: string) => request('groups', { method: 'POST', body: { name }, pin, prefer: 'return=representation' }) as Promise<Group[]>,
+    renameGroup: (id: string, name: string, pin: string) => request('groups?id=eq.' + id, { method: 'PATCH', body: { name }, pin }),
+    deleteGroup: (id: string, pin: string) => request('groups?id=eq.' + id, { method: 'DELETE', pin }),
+    addMembers: (gid: string, pids: string[], pin: string) => request('group_members?on_conflict=group_id,person_id', { method: 'POST', body: pids.map((person_id) => ({ group_id: gid, person_id })), pin, prefer: 'resolution=ignore-duplicates' }),
+    removeMember: (gid: string, pid: string, pin: string) => request('group_members?group_id=eq.' + gid + '&person_id=eq.' + pid, { method: 'DELETE', pin }),
+    createPeople: (names: string[], pin: string) => request('people', { method: 'POST', body: names.map((n) => ({ name: n.trim(), ...splitName(n) })), pin, prefer: 'return=representation' }) as Promise<Person[]>,
+    addEntries: (compId: string, items: { name: string; person_id: string; bib?: number | null }[], startIndex: number, pin: string) =>
+        request('athletes', { method: 'POST', body: items.map((it, i) => ({ name: it.name, person_id: it.person_id, order_index: startIndex + i, comp_id: compId, bib: it.bib == null ? null : it.bib })), pin }),
+    renamePerson: async (id: string, first_name: string, last_name: string, pin: string) => {
+        const name = joinName(first_name, last_name);
+        await request('people?id=eq.' + id, { method: 'PATCH', body: { name, first_name: first_name.trim(), last_name: last_name.trim() }, pin });
+        await request('athletes?person_id=eq.' + id, { method: 'PATCH', body: { name }, pin });
+    },
+    savePriv: (p: PersonPriv, pin: string) => request('people_private?on_conflict=person_id', { method: 'POST', body: p, pin, prefer: 'resolution=merge-duplicates' }),
+    mergePeople: async (fromId: string, to: Person, pin: string) => {
+        await request('athletes?person_id=eq.' + fromId, { method: 'PATCH', body: { person_id: to.id, name: to.name }, pin });
+        const [a, b] = await Promise.all([
+            request('people_private?select=person_id,gender,birth_year,club&person_id=eq.' + fromId, { pin }) as Promise<PersonPriv[]>,
+            request('people_private?select=person_id&person_id=eq.' + to.id, { pin }) as Promise<{ person_id: string }[]>]);
+        if (a[0] && !b[0]) await request('people_private?on_conflict=person_id', { method: 'POST', body: { ...a[0], person_id: to.id }, pin, prefer: 'resolution=merge-duplicates' });
+        const gm = (await request('group_members?select=group_id&person_id=eq.' + fromId, { pin })) as { group_id: string }[];
+        if (gm.length) await request('group_members?on_conflict=group_id,person_id', { method: 'POST', body: gm.map((x) => ({ group_id: x.group_id, person_id: to.id })), pin, prefer: 'resolution=ignore-duplicates' });
+        await request('people?id=eq.' + fromId, { method: 'DELETE', pin });
+    },
+    deletePerson: (id: string, pin: string) => request('people?id=eq.' + id, { method: 'DELETE', pin }),
+    boulders: async (compId: string, eventId?: string | null) => {
+        if (eventId) {
+            const rows = (await request('class_boulders?select=boulders(id,name,image_path,order_index)&comp_id=eq.' + encodeURIComponent(compId))) as { boulders: Boulder | null }[];
+            return rows.map((r) => r.boulders).filter((b): b is Boulder => !!b).sort((x, y) => x.order_index - y.order_index);
+        }
+        return (await request('boulders?select=id,name,image_path,order_index&order=order_index.asc' + cf(compId))) as Boulder[];
+    },
+    createEvent: (e: { name: string; round: string; round_seconds: number; season_year?: number }, pin: string) =>
+        request('events', { method: 'POST', body: e, pin, prefer: 'return=representation' }) as Promise<{ id: string }[]>,
+    createClasses: (eventId: string, e: { name: string; round: string; round_seconds: number }, cats: string[], pin: string) =>
+        request('comps', { method: 'POST', body: cats.map((category) => ({ ...e, category, is_active: false, event_id: eventId })), pin, prefer: 'return=representation' }) as Promise<Comp[]>,
+    duplicateEvent: async (src: { eid: string; round: string; round_seconds: number; classes: Comp[] }, name: string, withAthletes: boolean, withBoulders: boolean, pin: string): Promise<string> => {
+        const ev = (await request('events', { method: 'POST', body: { name, round: src.round, round_seconds: src.round_seconds }, pin, prefer: 'return=representation' })) as { id: string }[];
+        const eid = ev && ev[0] ? ev[0].id : '';
+        if (!eid) throw new Error('The copy was not created.');
+        const made = (await request('comps', { method: 'POST', body: src.classes.map((c) => ({ name, category: c.category, round: src.round, round_seconds: src.round_seconds, is_active: false, event_id: eid })), pin, prefer: 'return=representation' })) as Comp[];
+        const newOf = (c: Comp) => made.find((m) => m.category === c.category);
+        if (withBoulders) {
+            const wall = (await request('boulders?select=id,name,image_path,order_index&order=order_index.asc&event_id=eq.' + encodeURIComponent(src.eid))) as Boulder[];
+            if (wall.length) {
+                const nb = (await request('boulders', { method: 'POST', body: wall.map((b) => ({ name: b.name, image_path: b.image_path, order_index: b.order_index, event_id: eid })), pin, prefer: 'return=representation' })) as Boulder[];
+                const map: Record<string, string> = {};
+                wall.forEach((b, i) => { if (nb[i]) map[b.id] = nb[i].id; });
+                for (const c of src.classes) {
+                    const n = newOf(c); if (!n) continue;
+                    const ids = ((await request('class_boulders?select=boulder_id&comp_id=eq.' + encodeURIComponent(c.id))) as { boulder_id: string }[]).map((l) => map[l.boulder_id]).filter((v) => !!v);
+                    if (ids.length) await request('class_boulders?on_conflict=comp_id,boulder_id', { method: 'POST', body: ids.map((boulder_id) => ({ comp_id: n.id, boulder_id })), pin, prefer: 'resolution=ignore-duplicates' });
+                }
+            }
+        }
+        if (withAthletes) {
+            for (const c of src.classes) {
+                const n = newOf(c); if (!n) continue;
+                const ath = (await request('athletes?select=name,order_index,person_id&order=order_index.asc&comp_id=eq.' + encodeURIComponent(c.id))) as Athlete[];
+                if (ath.length) await request('athletes', { method: 'POST', body: ath.map((t) => ({ name: t.name, order_index: t.order_index, comp_id: n.id, person_id: t.person_id || null })), pin });
+            }
+        }
+        return made[0] ? made[0].id : '';
+    },
+    wallBoulders: (eventId: string) => request('boulders?select=id,name,image_path,order_index&order=order_index.asc&event_id=eq.' + encodeURIComponent(eventId)) as Promise<Boulder[]>,
+    addWallBoulder: (eventId: string, name: string, orderIndex: number, pin: string) =>
+        request('boulders', { method: 'POST', body: { name, image_path: null, order_index: orderIndex, event_id: eventId }, pin, prefer: 'return=representation' }) as Promise<Boulder[]>,
+    classLinks: async (compId: string) => ((await request('class_boulders?select=boulder_id&comp_id=eq.' + encodeURIComponent(compId))) as { boulder_id: string }[]).map((x) => x.boulder_id),
+    linkBoulders: (compId: string, ids: string[], pin: string) =>
+        request('class_boulders?on_conflict=comp_id,boulder_id', { method: 'POST', body: ids.map((boulder_id) => ({ comp_id: compId, boulder_id })), pin, prefer: 'resolution=ignore-duplicates' }),
+    unlinkBoulder: async (compId: string, boulderId: string, pin: string) => {
+        await request('results?comp_id=eq.' + compId + '&boulder_id=eq.' + boulderId, { method: 'DELETE', pin });
+        await request('class_boulders?comp_id=eq.' + compId + '&boulder_id=eq.' + boulderId, { method: 'DELETE', pin });
+    },
+    boulderHasResults: async (boulderId: string) => {
+        const r = await request('results?select=id&limit=1&boulder_id=eq.' + boulderId);
+        return Array.isArray(r) && r.length > 0;
+    },
+    setEventLive: (ids: string[], on: boolean, pin: string) => request('comps?id=in.(' + ids.join(',') + ')', { method: 'PATCH', body: { is_active: on }, pin }),
+    setEventStatus: (eventId: string, status: string, pin: string) => request('events?id=eq.' + eventId, { method: 'PATCH', body: { status }, pin }),
+    setEventHidden: (eventId: string, hidden: boolean, pin: string) => request('events?id=eq.' + eventId, { method: 'PATCH', body: { hidden }, pin }),
+    updateEvent: async (eventId: string, e: { name: string; round: string; round_seconds: number }, pin: string) => {
+        await request('events?id=eq.' + eventId, { method: 'PATCH', body: e, pin });
+        await request('comps?event_id=eq.' + eventId, { method: 'PATCH', body: e, pin });
+    },
+    deleteEventRows: async (eventId: string, pin: string) => {
+        await request('boulders?event_id=eq.' + eventId, { method: 'DELETE', pin });
+        await request('events?id=eq.' + eventId, { method: 'DELETE', pin });
+    },
     results: (compId: string) => request('results?select=id,comp_id,athlete_id,boulder_id,zone,top,attempts_to_zone,attempts_to_top,updated_at' + cf(compId)) as Promise<Result[]>,
     checkPin: (pin: string) => request('rpc/coach_ok', { method: 'POST', body: {}, pin }) as Promise<boolean>,
-    addAthletes: (compId: string, names: string[], startIndex: number, pin: string) =>
-        request('athletes', { method: 'POST', body: names.map((name, i) => ({ name, order_index: startIndex + i, comp_id: compId })), pin }),
     addBoulder: (compId: string, name: string, imagePath: string | null, orderIndex: number, pin: string) =>
         request('boulders', { method: 'POST', body: { name, image_path: imagePath, order_index: orderIndex, comp_id: compId }, pin, prefer: 'return=representation' }) as Promise<Boulder[]>,
     patch: (table: string, id: string, body: unknown, pin: string) => request(`${table}?id=eq.${id}`, { method: 'PATCH', body, pin }),
@@ -80,11 +221,11 @@ export const db = {
             jpin: auth.judge ? auth.pin : undefined,
             prefer: 'resolution=merge-duplicates',
         }),
-    judgeCodeOk: (code: string) => request('rpc/judge_code_ok', { method: 'POST', body: { code_in: code } }) as Promise<boolean>,
-    getJudgeCode: (pin: string) => request('rpc/get_global_judge_code', { method: 'POST', body: {}, pin }) as Promise<string | null>,
+    judgeEvents: (code: string) => request('rpc/judge_events_for_code', { method: 'POST', body: { code_in: code } }) as Promise<string[]>,
+    getEventJudgeCode: (eid: string, pin: string) => request('rpc/get_event_judge_code', { method: 'POST', body: { eid }, pin }) as Promise<string | null>,
     getShowTimer: () => request('app_settings?select=value&key=eq.show_judge_timer').then((r) => !(Array.isArray(r) && r[0] && r[0].value === 'false')).catch(() => true) as Promise<boolean>,
     setShowTimer: (show: boolean, pin: string) => request('rpc/set_judge_timer', { method: 'POST', body: { show }, pin }),
-    setJudgeCode: (code: string, pin: string) => request('rpc/set_global_judge_code', { method: 'POST', body: { new_code: code }, pin }),
+    setEventJudgeCode: (eid: string, code: string, pin: string) => request('rpc/set_event_judge_code', { method: 'POST', body: { eid, new_code: code }, pin }),
 };
 
 export function compLabel(c: Comp): string {

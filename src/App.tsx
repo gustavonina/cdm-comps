@@ -1,14 +1,32 @@
 import React, { useState } from 'react';
 import { FileCard } from './instinct-shim';
-import { Athlete, Boulder, Comp, Result, compLabel, fmtClock, computeRanking, db, deleteStored, resizeImage, uploadImage } from './api';
+import { Athlete, Boulder, Comp, Entry, Person, PersonPriv, Result, compLabel, isPublicComp, seasonOf, fmtClock, computeRanking, db, deleteStored, resizeImage, uploadImage } from './api';
 import { useBeep, useCompData, useImages, useTimer } from './hooks';
+import { AddAthlete, FillFromPeople, FillPlan, PeopleTab, groupMemberIds, planFill, usePeople } from './people';
 import { Banner, BoulderPhotos, LiveHeader, RankingTable, ResultsGrid, TimerCard } from './components';
 
 type Msg = { kind: 'error' | 'ok' | 'info'; text: string } | null;
 
-const AGES = ['U11', 'U13', 'U15', 'U17', 'U19', '15+', 'Open'];
-const CAT_RE = /^(U11|U13|U15|U17|U19|15\+|Open) (M|F|Mixed)$/;
+const AGES = ['U9', 'U11', 'U13', 'U15', 'U17', 'U19', '15+', 'Open', 'Masters'];
+const CAT_RE = /^(U9|U11|U13|U15|U17|U19|15\+|Open|Masters) (M|F|Mixed)$/;
 const roundSeconds = (r: string) => (r === 'Semi' ? 300 : 240);
+type CompStatus = 'setup' | 'live' | 'past';
+const evStatus = (c: Comp): CompStatus => (c.event_id && (c.ev_status === 'setup' || c.ev_status === 'live' || c.ev_status === 'past') ? (c.is_active ? 'live' : (c.ev_status === 'live' ? 'past' : c.ev_status)) : c.is_active ? 'live' : 'past');
+const firstOf = (cls: Comp[]): Comp | undefined => AGES.map((a) => cls.find((c) => c.category.split(' ')[0] === a)).find((c) => !!c) || cls[0];
+type CompGroup = { key: string; eid: string; name: string; round: string; date: string; status: CompStatus; hidden: boolean; cls: Comp[]; legacy?: Comp };
+function buildGroups(comps: Comp[]): CompGroup[] {
+    const keys: string[] = []; const out: CompGroup[] = [];
+    for (const c of comps.slice().reverse()) {
+        const key = c.event_id ? 'e:' + c.event_id : c.id;
+        if (keys.includes(key)) continue;
+        keys.push(key);
+        const all = c.event_id ? comps.filter((x) => x.event_id === c.event_id) : [c];
+        const used = all.filter((x) => !x.hidden && (x.n_athletes || 0) > 0);
+        out.push({ key, eid: c.event_id || '', name: c.name, round: c.round, date: all.reduce((m, x) => (x.created_at < m ? x.created_at : m), all[0].created_at), status: c.event_id ? (all.some((x) => x.is_active) ? 'live' : evStatus(c) === 'live' ? 'past' : evStatus(c)) : evStatus(c), hidden: !!c.ev_hidden, cls: used.length && !(c.event_id && evStatus(c) === 'setup' && !all.some((x) => x.is_active)) ? used : all, legacy: c.event_id ? undefined : c });
+    }
+    return out;
+}
+
 function CompFields(props: { cat: string; setCat: (v: string) => void; round: string; setRound: (v: string) => void }) {
     const [age, gender] = props.cat.split(' ');
     return (
@@ -46,39 +64,162 @@ function CompList(props: { comps: Comp[]; compId: string; onPick: (id: string) =
     );
 }
 
+function HistoryTab(props: { comps: Comp[]; onOpen: (id: string) => void }) {
+    const [q, setQ] = useState('');
+    const groups = buildGroups(props.comps.filter(isPublicComp));
+    const term = q.trim().toLowerCase();
+    const shown = groups.filter((g) => !term || (g.name + ' ' + g.round + ' ' + g.cls.map((c) => c.category).join(' ')).toLowerCase().includes(term));
+    const months: { label: string; items: typeof groups }[] = [];
+    const liveNow = shown.filter((g) => g.status === 'live');
+    if (liveNow.length) months.push({ label: 'Live', items: liveNow });
+    for (const g of shown.filter((x) => x.status === 'past')) {
+        const label = 'Past · ' + new Date(g.date).toLocaleDateString('en-GB', { month: 'long', year: 'numeric' });
+        const last = months[months.length - 1];
+        if (last && last.label === label) last.items.push(g); else months.push({ label, items: [g] });
+    }
+    return (
+        <>
+            <div className="bc-card"><h3 className="bc-h">Comps ({groups.length})</h3>
+                <input className="bc-input" placeholder="Search by name, round or class" value={q} onChange={(e) => setQ(e.target.value)} aria-label="Search comps" />
+            </div>
+            {groups.length === 0 && <Banner kind="info">No competitions yet. Live and past competitions show up here.</Banner>}
+            {groups.length > 0 && shown.length === 0 && <Banner kind="info">Nothing matches.</Banner>}
+            {months.map((m) => (
+                <div className="bc-card" key={m.label}><h3 className="bc-h">{m.label}</h3>
+                    {m.items.map((g) => (
+                        <div className="bc-comprow" key={g.key}>
+                            <button type="button" className="bc-compbtn" onClick={() => { const f = g.legacy || firstOf(g.cls); if (f) props.onOpen(f.id); }}>
+                                <span className="bc-list-name">{g.name}{g.round ? ' · ' + g.round : ''}</span>
+                                <span className="bc-muted">{g.cls.length === 1 ? g.cls[0].category : g.cls.length + ' classes'} · {new Date(g.date).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' })}</span>
+                            </button>
+                        </div>))}
+                </div>))}
+        </>
+    );
+}
+
+function CoachCompsTab(props: { comps: Comp[]; busy: boolean; askEnd: string; askDel: string; onOpen: (id: string) => void; onState: (eid: string, to: CompStatus) => void; onHide: (eid: string, v: boolean) => void; onDelete: (eid: string) => void; onLegacy: (c: Comp) => void; onDuplicate: (g: CompGroup, name: string, withAthletes: boolean, withBoulders: boolean) => void }) {
+    const [q, setQ] = useState('');
+    const [dupKey, setDupKey] = useState('');
+    const [dupName, setDupName] = useState('');
+    const [dupAth, setDupAth] = useState(true);
+    const [dupBo, setDupBo] = useState(true);
+    const [openKey, setOpenKey] = useState('');
+    const all = buildGroups(props.comps);
+    const term = q.trim().toLowerCase();
+    const shown = all.filter((g) => !term || (g.name + ' ' + g.round + ' ' + g.cls.map((c) => c.category).join(' ')).toLowerCase().includes(term));
+    const sections: { label: string; items: CompGroup[] }[] = [];
+    const live = shown.filter((g) => g.status === 'live'); const setup = shown.filter((g) => g.status === 'setup');
+    if (live.length) sections.push({ label: 'Live', items: live });
+    if (setup.length) sections.push({ label: 'Setup', items: setup });
+    for (const g of shown.filter((x) => x.status === 'past')) {
+        const label = 'Past · ' + new Date(g.date).toLocaleDateString('en-GB', { month: 'long', year: 'numeric' });
+        const last = sections[sections.length - 1];
+        if (last && last.label === label) last.items.push(g); else sections.push({ label, items: [g] });
+    }
+    const row = (g: CompGroup) => { const open = openKey === g.key; return (
+        <div key={g.key}>
+            <div className="bc-comprow">
+                <button type="button" className={'bc-compbtn' + (open ? ' bc-tab-on' : '')} aria-expanded={open} onClick={() => setOpenKey(open ? '' : g.key)}>
+                    <span className="bc-list-name">{g.name}{g.round ? ' · ' + g.round : ''}</span>
+                    <span className="bc-muted">{g.cls.length === 1 ? g.cls[0].category : g.cls.length + ' classes'}{g.hidden ? ' · hidden' : ''} · {new Date(g.date).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' })}</span>
+                </button>
+            </div>
+            {open && (
+                <div className="bc-cc-open">
+                    <div className="bc-row">{g.cls.map((c) => <button type="button" key={c.id} className="bc-chip" onClick={() => props.onOpen(c.id)}>{c.category} · {c.n_athletes || 0}</button>)}</div>
+                    <div className="bc-row bc-nowrap bc-three">
+                        {g.legacy
+                            ? <button type="button" className={'bc-btn ' + (g.legacy.is_active ? 'bc-btn-end' : 'bc-btn-golive')} disabled={props.busy} onClick={() => props.onLegacy(g.legacy as Comp)}>{g.legacy.is_active ? 'End' : 'Set live'}</button>
+                            : g.status === 'live'
+                                ? <button type="button" className={'bc-btn bc-btn-end' + (props.askEnd === g.eid ? ' bc-btn-end-ask' : '')} disabled={props.busy} onClick={() => props.onState(g.eid, 'past')}>{props.askEnd === g.eid ? 'End?' : 'End'}</button>
+                                : <button type="button" className="bc-btn bc-btn-golive" disabled={props.busy} onClick={() => props.onState(g.eid, g.status === 'past' ? 'setup' : 'live')}>{g.status === 'past' ? 'Back to setup' : 'Set live'}</button>}
+                        {!g.legacy && <button type="button" className="bc-btn bc-btn-act" disabled={props.busy} onClick={() => props.onHide(g.eid, !g.hidden)}>{g.hidden ? 'Private' : 'Public'}</button>}
+                        {!g.legacy && g.status !== 'past' && <button type="button" className="bc-btn bc-btn-danger" disabled={props.busy} onClick={() => props.onDelete(g.eid)}>{props.askDel === g.eid ? 'Sure? Delete' : 'Delete'}</button>}
+                    </div>
+                    {!g.legacy && (dupKey !== g.key
+                        ? <button type="button" className="bc-btn bc-btn-secondary" disabled={props.busy} onClick={() => { setDupKey(g.key); setDupName(g.name + ' (copy)'); setDupAth(true); setDupBo(true); }}>Duplicate</button>
+                        : <div className="bc-cc-open">
+                            <input className="bc-input" value={dupName} onChange={(e) => setDupName(e.target.value)} aria-label="Name of the copy" />
+                            <span className="bc-muted">Copies all {props.comps.filter((c) => c.event_id === g.eid).length} classes, including empty ones. Results are never copied. The copy starts in Setup.</span>
+                            <label className="bc-muted bc-check"><input type="checkbox" checked={dupAth} onChange={(e) => setDupAth(e.target.checked)} /> Athletes</label>
+                            <label className="bc-muted bc-check"><input type="checkbox" checked={dupBo} onChange={(e) => setDupBo(e.target.checked)} /> Boulders (with photos)</label>
+                            <div className="bc-row bc-nowrap bc-three">
+                                <button type="button" className="bc-btn bc-btn-ghost" onClick={() => setDupKey('')}>Cancel</button>
+                                <button type="button" className="bc-btn bc-btn-primary" disabled={props.busy || !dupName.trim()} onClick={() => { props.onDuplicate(g, dupName.trim(), dupAth, dupBo); setDupKey(''); }}>Duplicate</button>
+                            </div>
+                        </div>)}
+                </div>)}
+        </div>); };
+    return (
+        <>
+            <div className="bc-card"><h3 className="bc-h">Comps ({all.length})</h3>
+                <input className="bc-input" placeholder="Search by name, round or class" value={q} onChange={(e) => setQ(e.target.value)} aria-label="Search comps" />
+            </div>
+            {all.length === 0 && <Banner kind="info">No comps yet. Create one in the Create tab.</Banner>}
+            {all.length > 0 && shown.length === 0 && <Banner kind="info">Nothing matches.</Banner>}
+            {sections.map((m) => <div className="bc-card" key={m.label}><h3 className="bc-h">{m.label} ({m.items.length})</h3>{m.items.map(row)}</div>)}
+        </>
+    );
+}
+
 function ViewTab(props: { data: ReturnType<typeof useCompData>; images: Record<string, string>; onPick: (id: string) => void }) {
     const { athletes, boulders, results, error, loadedAt, loading, comps, compId } = props.data;
     const cur = comps.find((c) => c.id === compId);
     const rows = computeRanking(athletes, results);
-    const live = comps.filter((c) => c.is_active);
+    const curPublic = !!cur && isPublicComp(cur);
     const pickTop = (id: string) => { props.onPick(id); window.scrollTo(0, 0); };
+    const pubGroups = buildGroups(comps.filter(isPublicComp));
+    const options = [...pubGroups.filter((g) => g.status === 'live'), ...pubGroups.filter((g) => g.status === 'past')].map((g) => ({ key: g.key, label: g.legacy ? compLabel(g.legacy) : g.name + (g.round ? ' · ' + g.round : ''), live: g.status === 'live' }));
+    const split = (c: Comp) => { const p = c.category.split(' '); return { age: p[0] || '', g: p[1] || '' }; };
+    const curKey = cur && curPublic ? (cur.event_id ? 'e:' + cur.event_id : cur.id) : '';
+    const inList = options.some((o) => o.key === curKey);
+    const curGroup = pubGroups.find((g) => g.key === curKey);
+    const evClasses = cur && cur.event_id && curGroup ? curGroup.cls : [];
+    const curAge = cur ? split(cur).age : '';
+    const curGender = cur ? split(cur).g : '';
+    const ageList = AGES.filter((a) => evClasses.some((c) => split(c).age === a));
+    const genderList = ['M', 'F', 'Mixed'].filter((g) => evClasses.some((c) => split(c).age === curAge && split(c).g === g));
+    const pickClass = (age: string, g: string) => {
+        const inAge = evClasses.filter((c) => split(c).age === age);
+        const t = inAge.find((c) => split(c).g === g) || inAge[0];
+        if (t) pickTop(t.id);
+    };
+    const pickKey = (k: string) => {
+        const g = pubGroups.find((x) => x.key === k);
+        const first = g ? (g.legacy || firstOf(g.cls)) : undefined;
+        if (first) pickTop(first.id);
+    };
     return (
         <>
-            <LiveHeader loadedAt={loadedAt} error={error} />
+            <LiveHeader loadedAt={loadedAt} error={error} isLive={curGroup?.status === 'live'} />
             {error && <Banner kind="error">{error}</Banner>}
-            {live.length > 0 && (
-                <select className="bc-input" value={cur && !cur.is_active ? '' : compId} onChange={(e) => pickTop(e.target.value)} aria-label="Live comp">
-                    {cur && !cur.is_active && <option value="" disabled>Choose a live comp</option>}
-                    {live.map((c) => <option key={c.id} value={c.id}>{compLabel(c)}</option>)}
+            {options.length > 0 && (
+                <select className="bc-input" value={inList ? curKey : ''} onChange={(e) => pickKey(e.target.value)} aria-label="Competition">
+                    {!inList && <option value="" disabled>Choose a comp</option>}
+                    {options.some((o) => o.live) && <optgroup label="Live">{options.filter((o) => o.live).map((o) => <option key={o.key} value={o.key}>{o.label}</option>)}</optgroup>}
+                    {options.some((o) => !o.live) && <optgroup label="Past">{options.filter((o) => !o.live).map((o) => <option key={o.key} value={o.key}>{o.label}</option>)}</optgroup>}
                 </select>)}
-            {cur && !cur.is_active && <div className="bc-compname">{compLabel(cur)} (past comp)</div>}
-            {!loading && comps.length === 0 && !error && <Banner kind="info">No comps yet. The coach creates one in Coach mode.</Banner>}
-            {!loading && comps.length > 0 && athletes.length === 0 && <Banner kind="info">No athletes yet. The coach adds them in Coach mode.</Banner>}
-            {athletes.length > 0 && (
+            {evClasses.length > 0 && (
+                <div className="bc-classnav">
+                    <div className="bc-scroll" role="tablist" aria-label="Age category">
+                        {ageList.map((a) => <button type="button" role="tab" key={a} aria-selected={a === curAge} className={'bc-chip' + (a === curAge ? ' bc-chip-on' : '')} onClick={() => pickClass(a, genderList.includes(curGender) || !curGender ? curGender : '')}>{a}</button>)}
+                    </div>
+                    <div className="bc-seg" role="tablist" aria-label="Gender">
+                        {genderList.map((g) => <button type="button" role="tab" key={g} aria-selected={g === curGender} className={'bc-chip' + (g === curGender ? ' bc-chip-on' : '')} onClick={() => pickClass(curAge, g)}>{g}</button>)}
+                    </div>
+                </div>)}
+            {cur && curPublic && !cur.is_active && !cur.event_id && <div className="bc-compname">{compLabel(cur)} (past comp)</div>}
+            {!loading && options.length === 0 && !error && <Banner kind="info">No live or past competitions yet.</Banner>}
+            {!loading && curPublic && comps.length > 0 && athletes.length === 0 && <Banner kind="info">No athletes yet. The coach adds them in the Admin tab.</Banner>}
+            {curPublic && athletes.length > 0 && (
                 <div className="bc-card"><h3 className="bc-h">Standings</h3><RankingTable rows={rows} /></div>
             )}
-            {athletes.length > 0 && boulders.length > 0 && (
+            {curPublic && athletes.length > 0 && boulders.length > 0 && (
                 <div className="bc-card"><h3 className="bc-h">Boulder by boulder</h3>
                     <ResultsGrid athletes={athletes} boulders={boulders} results={results} /></div>
             )}
-            {boulders.some((b) => !!b.image_path) && (<div className="bc-card"><h3 className="bc-h">Boulders</h3><BoulderPhotos boulders={boulders} images={props.images} /></div>)}
-            {comps.some((c) => !c.is_active) && (
-                <div className="bc-card"><h3 className="bc-h">Past comps ({comps.filter((c) => !c.is_active).length})</h3>
-                    <select className="bc-input" value={cur && !cur.is_active ? cur.id : ''} onChange={(e) => { if (e.target.value) pickTop(e.target.value); }} aria-label="Past comp">
-                        <option value="" disabled>Choose a past comp</option>
-                        {comps.filter((c) => !c.is_active).slice().reverse().map((c) => <option key={c.id} value={c.id}>{compLabel(c)} · {new Date(c.created_at).toLocaleDateString()}</option>)}
-                    </select>
-                </div>)}
+            {curPublic && boulders.some((b) => !!b.image_path) && (<div className="bc-card"><h3 className="bc-h">Boulders</h3><BoulderPhotos boulders={boulders} images={props.images} /></div>)}
         </>
     );
 }
@@ -127,11 +268,11 @@ function RunTab(props: { data: ReturnType<typeof useCompData>; auth: { pin: stri
                 {!curA || !curB ? <span className="bc-muted">The coach has to add athletes and boulders first.</span> : (
                     <>
                         <div className="bc-bgrid" style={{ gridTemplateColumns: 'repeat(' + Math.min(boulders.length, 6) + ', minmax(0, 1fr))' }}>{boulders.map((b, i) => (
-                            <button type="button" key={b.id} title={b.name} className={'bc-chip bc-bchip' + (b === curB ? ' bc-chip-on' : '')} aria-pressed={b === curB} onClick={() => setSelB(i)}>B{i + 1}</button>))}</div>
+                            <button type="button" key={b.id} title={b.name} className={'bc-chip bc-bchip' + (b === curB ? ' bc-chip-on' : '')} aria-pressed={b === curB} onClick={() => setSelB(i)}>{curComp && curComp.event_id ? b.name : 'B' + (i + 1)}</button>))}</div>
                         <div className="bc-now2"><div className="bc-muted">{curB.name}</div></div>
                         <div className="bc-athrow">
                             <button type="button" className="bc-mini" onClick={() => { setSelA(Math.max(0, selA - 1)); timer.reset(); }} aria-label="Previous athlete">‹</button>
-                            <div className="bc-now"><b>{curA.name}</b><div className="bc-muted">{athletes.indexOf(curA) + 1} of {athletes.length}</div></div>
+                            <div className="bc-now"><b>{curA.bib != null ? curA.bib + ' · ' : ''}{curA.name}</b><div className="bc-muted">{athletes.indexOf(curA) + 1} of {athletes.length}</div></div>
                             <button type="button" className="bc-mini" onClick={() => { setSelA(Math.min(athletes.length - 1, selA + 1)); timer.reset(); }} aria-label="Next athlete">›</button>
                         </div>
                         {showTimer === true && <TimerCard left={timer.left} running={timer.running} onStart={timer.start} onPause={timer.pause} onReset={timer.reset} />}
@@ -158,31 +299,33 @@ function RunTab(props: { data: ReturnType<typeof useCompData>; auth: { pin: stri
 function JudgeTab(props: { data: ReturnType<typeof useCompData>; onPick: (id: string) => void }) {
     const { data } = props;
     const [code, setCode] = useState<string | null>(null);
+    const [evIds, setEvIds] = useState<string[]>([]);
     const [selId, setSelId] = useState('');
     const [input, setInput] = useState('');
     const [msg, setMsg] = useState('');
     const [busy, setBusy] = useState(false);
-    const live = data.comps.filter((c) => c.is_active).slice().reverse();
+    const live = data.comps.filter((c) => c.is_active && !!c.event_id && evIds.includes(c.event_id)).slice().reverse();
     const cur = live.find((c) => c.id === selId) || live[0];
     const curId = cur ? cur.id : '';
     React.useEffect(() => { if (code !== null && curId) props.onPick(curId); }, [code, curId]); // eslint-disable-line react-hooks/exhaustive-deps
     const enter = async () => {
         setBusy(true); setMsg('');
         try {
-            const ok = await db.judgeCodeOk(input);
-            if (ok) { setCode(input); setInput(''); } else setMsg('Wrong judge code.');
+            const ids = await db.judgeEvents(input);
+            if (ids && ids.length) { setEvIds(ids); setCode(input); setInput(''); } else setMsg('Wrong judge code, or that comp is not live.');
         } catch (e) { setMsg(e instanceof Error ? e.message : String(e)); }
         setBusy(false);
     };
     if (code !== null) {
         return (
             <>
+                {cur && <div className="bc-compname">{cur.name}{cur.round ? ' · ' + cur.round : ''}</div>}
                 <div className="bc-row bc-nowrap" style={{ alignItems: 'center' }}>
                     {live.length > 0 ? (
-                        <select className="bc-input bc-grow" value={curId} onChange={(e) => setSelId(e.target.value)} aria-label="Live comp to judge">
-                            {live.map((c) => <option key={c.id} value={c.id}>{compLabel(c)}</option>)}
+                        <select className="bc-input bc-grow" value={curId} onChange={(e) => setSelId(e.target.value)} aria-label="Class to judge">
+                            {live.map((c) => <option key={c.id} value={c.id}>{c.category}</option>)}
                         </select>
-                    ) : <span className="bc-muted bc-grow">No live comp right now.</span>}
+                    ) : <span className="bc-muted bc-grow">This comp is not live right now.</span>}
                 </div>
                 {cur && (data.compId === cur.id ? <RunTab data={data} auth={{ pin: code, judge: true }} /> : <Banner kind="info">Loading…</Banner>)}
             </>
@@ -193,11 +336,11 @@ function JudgeTab(props: { data: ReturnType<typeof useCompData>; onPick: (id: st
             <input className="bc-input bc-jin" type="password" inputMode="numeric" pattern="[0-9]*" autoComplete="off" maxLength={4} placeholder="••••" value={input} onChange={(e) => setInput(e.target.value.replace(/\D/g, '').slice(0, 4))} onKeyDown={(e) => { if (e.key === 'Enter' && input.length === 4) void enter(); }} />
             <button type="button" className="bc-btn bc-btn-primary" disabled={busy || input.length !== 4} onClick={() => void enter()}>Open judge console</button>
             {msg && <Banner kind="error">{msg}</Banner>}
-            <span className="bc-muted">Kept in memory only. You enter it again after a reload.</span></div>
+            </div>
     );
 }
 
-function CoachTab(props: { data: ReturnType<typeof useCompData>; images: Record<string, string>; pin: string; onPick: (id: string | null) => void }) {
+function CoachTab(props: { data: ReturnType<typeof useCompData>; images: Record<string, string>; pin: string; onPick: (id: string | null) => void; onProfile: (id: string) => void }) {
     const { data, pin } = props;
     const { athletes, boulders, results, comps, compId } = data;
     const curComp = comps.find((c) => c.id === compId);
@@ -211,27 +354,65 @@ function CoachTab(props: { data: ReturnType<typeof useCompData>; images: Record<
     const [editFor, setEditFor] = useState('');
     if (curComp && editFor !== curComp.id) { setEditFor(curComp.id); setEName(curComp.name); setECat(curComp.category); setERound(curComp.round); }
     const [msg, setMsg] = useState<Msg>(null);
-    const [names, setNames] = useState('');
     const [busy, setBusy] = useState(false);
     const [confirmClear, setConfirmClear] = useState(false);
     const [askEnd, setAskEnd] = useState(false);
     React.useEffect(() => { if (!askEnd) return; const t = setTimeout(() => setAskEnd(false), 5000); return () => clearTimeout(t); }, [askEnd]);
-    const [sub, setSub] = useState<'setup' | 'comps'>('setup');
+    const ppl = usePeople(pin);
+    const [sub, setSub] = useState<'setup' | 'create' | 'comps' | 'people'>('setup');
     const [nWithAth, setNWithAth] = useState(true);
     const [jCode, setJCode] = useState<string | null>(null);
     const [jNew, setJNew] = useState('');
     const [tShow, setTShow] = useState(true);
     React.useEffect(() => { void db.getShowTimer().then(setTShow); }, []);
+
+    const evId = curComp && curComp.event_id ? curComp.event_id : '';
     React.useEffect(() => {
         let dead = false;
-        db.getJudgeCode(pin).then((c) => { if (!dead) setJCode(c || ''); }).catch(() => { if (!dead) setJCode(''); });
+        setJCode(null);
+        if (!evId) return;
+        db.getEventJudgeCode(evId, pin).then((c) => { if (!dead) setJCode(c || ''); }).catch(() => { if (!dead) setJCode(''); });
         return () => { dead = true; };
-    }, [pin]);
-
+    }, [pin, evId]);
+    const [wall, setWall] = useState<Boulder[]>([]);
+    const [links, setLinks] = useState<string[]>([]);
+    const [askUntick, setAskUntick] = useState('');
+    const [showEmpty, setShowEmpty] = useState<Record<string, boolean>>({});
+    const [askEv, setAskEv] = useState('');
+    const [askDelEv, setAskDelEv] = useState('');
+    const [nvName, setNvName] = useState('');
+    const [nvRound, setNvRound] = useState('');
+    const [nvAges, setNvAges] = useState<string[]>([]);
+    const [nvG, setNvG] = useState<Record<string, string[]>>({});
+    const [nvCount, setNvCount] = useState('4');
+    const [nvYear, setNvYear] = useState(new Date().getFullYear());
+    const [nvFill, setNvFill] = useState(true);
+    const [nvSrc, setNvSrc] = useState<'all' | 'groups'>('all');
+    const [nvGroups, setNvGroups] = useState<string[]>([]);
+    const noteRef = React.useRef('');
+    const [eeFor, setEeFor] = useState('');
+    const [eeName, setEeName] = useState('');
+    const [eeRound, setEeRound] = useState('');
+    const [eeAges, setEeAges] = useState<string[]>([]);
+    const [eeG, setEeG] = useState<Record<string, string[]>>({});
+    if (curComp && curComp.event_id && eeFor !== curComp.event_id) {
+        const cl = comps.filter((x) => x.event_id === curComp.event_id);
+        const ag = AGES.filter((x) => cl.some((c) => c.category.split(' ')[0] === x));
+        const gg: Record<string, string[]> = {};
+        for (const x of ag) gg[x] = cl.filter((c) => c.category.split(' ')[0] === x).map((c) => c.category.split(' ')[1]);
+        setEeFor(curComp.event_id); setEeName(curComp.name); setEeRound(curComp.round); setEeAges(ag); setEeG(gg);
+    }
+    const wallImages = useImages(wall);
+    const loadWall = async () => {
+        if (!evId) { setWall([]); setLinks([]); return; }
+        try { const [w, l] = await Promise.all([db.wallBoulders(evId), db.classLinks(compId)]); setWall(w); setLinks(l); } catch { /* keeps the old list */ }
+    };
+    React.useEffect(() => { setAskUntick(''); void loadWall(); }, [evId, compId]); // eslint-disable-line react-hooks/exhaustive-deps
+    React.useEffect(() => { if (!askEv && !askDelEv) return; const t = setTimeout(() => { setAskEv(''); setAskDelEv(''); }, 5000); return () => clearTimeout(t); }, [askEv, askDelEv]);
     const act = async (label: string, fn: () => Promise<unknown>) => {
         setBusy(true);
         data.noteWrite();
-        try { await fn(); await data.refresh(); setMsg({ kind: 'ok', text: label }); }
+        try { await fn(); await data.refresh(); await loadWall(); setMsg({ kind: 'ok', text: label + (noteRef.current ? ' ' + noteRef.current : '') }); noteRef.current = ''; }
         catch (e) { setMsg({ kind: 'error', text: e instanceof Error ? e.message : String(e) }); }
         setBusy(false);
     };
@@ -242,11 +423,39 @@ function CoachTab(props: { data: ReturnType<typeof useCompData>; images: Record<
         if (!ok) throw new Error('The database rejected your coach code. Check it matches the one you put in the SQL script.');
     });
 
-    const addAthletes = () => {
-        const list = names.split(/\n|,/).map((s) => s.trim()).filter(Boolean);
-        if (!list.length) return;
-        const start = athletes.length ? Math.max(...athletes.map((a) => a.order_index)) + 1 : 0;
-        void act('Added ' + list.length + ' athlete(s).', async () => { await db.addAthletes(compId, list, start, pin); setNames(''); });
+    const nextIdx = () => (athletes.length ? Math.max(...athletes.map((a) => a.order_index)) + 1 : 0);
+    const nextBib = async (): Promise<number | null> => {
+        if (!evId || !sibs.some((c) => c.is_active)) return null;
+        const all = await db.eventAthletes(sibs.map((c) => c.id));
+        return 1 + Math.max(0, ...all.map((a) => a.bib || 0));
+    };
+    const addPeople = (list: { id: string; name: string }[]) => {
+        void act(list.length === 1 ? 'Added ' + list[0].name + '.' : 'Added ' + list.length + ' athletes.', async () => {
+            const bib0 = await nextBib();
+            await db.addEntries(compId, list.map((p, k) => ({ name: p.name, person_id: p.id, bib: bib0 == null ? null : bib0 + k })), nextIdx(), pin);
+            await ppl.reload();
+        });
+    };
+    const addNewPeople = (list: string[]) => {
+        void act(list.length === 1 ? 'Added ' + list[0] + ' as a new person.' : 'Added ' + list.length + ' new people.', async () => {
+            const bib0 = await nextBib();
+            const made = await db.createPeople(list, pin);
+            await db.addEntries(compId, made.map((p, k) => ({ name: p.name, person_id: p.id, bib: bib0 == null ? null : bib0 + k })), nextIdx(), pin);
+            await ppl.reload();
+        });
+    };
+    const applyFill = (plan: FillPlan) => {
+        const n = plan.perClass.reduce((k, x) => k + x.people.length, 0);
+        void act('Added ' + n + ' athlete' + (n === 1 ? '' : 's') + ' from people.', async () => {
+            const bib0 = await nextBib();
+            let bibK = 0;
+            for (const x of plan.perClass) {
+                const cur = await db.athletes(x.comp.id);
+                const start = cur.length ? Math.max(...cur.map((a) => a.order_index)) + 1 : 0;
+                await db.addEntries(x.comp.id, x.people.map((p) => ({ name: p.name, person_id: p.id, bib: bib0 == null ? null : bib0 + bibK++ })), start, pin);
+            }
+            await ppl.reload();
+        });
     };
     const move = (i: number, d: number) => {
         const a = athletes[i], b = athletes[i + d];
@@ -299,6 +508,146 @@ function CoachTab(props: { data: ReturnType<typeof useCompData>; images: Record<
         await db.remove('boulders', b.id, pin);
         if (b.image_path && (await db.imageUsers(b.image_path)).length === 0) await deleteStored(b.image_path, pin);
     });
+    const addWall = (n: number) => {
+        void act(n === 1 ? 'Boulder added to the wall.' : 'Added ' + n + ' boulders to the wall.', async () => {
+            let start = wall.length ? Math.max(...wall.map((b) => b.order_index)) + 1 : 0;
+            for (let k = 0; k < n; k++) { await db.addWallBoulder(evId, 'B' + (start + 1), start, pin); start++; }
+        });
+    };
+    const renameW = (b: Boulder, v: string) => {
+        const name = v.trim();
+        if (!name || name === b.name) return;
+        void act('Renamed in every class.', () => db.patch('boulders', b.id, { name }, pin));
+    };
+    const photoW = (b: Boulder, f: File | null) => {
+        if (!f) return;
+        void act('Photo saved for every class.', async () => {
+            const old = b.image_path;
+            const path = await uploadImage(await resizeImage(f), pin);
+            await db.patch('boulders', b.id, { image_path: path }, pin);
+            if (old && (await db.imageUsers(old)).length === 0) await deleteStored(old, pin);
+        });
+    };
+    const moveW = (i: number, d: number) => {
+        const list = wall.slice();
+        if (!list[i] || !list[i + d]) return;
+        const moved = list.splice(i, 1)[0];
+        list.splice(i + d, 0, moved);
+        void act('Wall order updated.', async () => {
+            for (let k = 0; k < list.length; k++) {
+                const b = list[k];
+                const body: Record<string, unknown> = {};
+                if (b.order_index !== k) body.order_index = k;
+                if (/^(Boulder |B)\d+$/.test(b.name) && b.name !== 'B' + (k + 1)) body.name = 'B' + (k + 1);
+                if (Object.keys(body).length) await db.patch('boulders', b.id, body, pin);
+            }
+        });
+    };
+    const removeW = (b: Boulder) => void act('Boulder removed from the wall.', async () => {
+        if (await db.boulderHasResults(b.id)) throw new Error(b.name + ' has scores in at least one class. Untick it in those classes first (that deletes its scores there).');
+        await db.remove('boulders', b.id, pin);
+        if (b.image_path && (await db.imageUsers(b.image_path)).length === 0) await deleteStored(b.image_path, pin);
+    });
+    const toggleLink = (b: Boulder) => {
+        if (!links.includes(b.id)) { void act(b.name + ' is in this class.', () => db.linkBoulders(compId, [b.id], pin)); return; }
+        if (results.some((r) => r.boulder_id === b.id)) { setMsg({ kind: 'info', text: b.name + ' has scores in this class, so it can not be removed from it.' }); return; }
+        void act(b.name + ' removed from this class.', () => db.unlinkBoulder(compId, b.id, pin));
+    };
+    const linkAll = () => void act('All wall boulders are in this class.', () => db.linkBoulders(compId, wall.filter((b) => !links.includes(b.id)).map((b) => b.id), pin));
+    const createEvent = () => void act('Competition created. It is in setup, set it live when it is ready.', async () => {
+        const name = nvName.trim();
+        if (!name) throw new Error('Give the competition a name.');
+        if (!nvRound) throw new Error('Pick a round.');
+        const cats = AGES.filter((a) => nvAges.includes(a)).flatMap((a) => ['M', 'F', 'Mixed'].filter((g) => (nvG[a] || []).includes(g)).map((g) => a + ' ' + g));
+        if (!cats.length) throw new Error('Pick at least one age and gender.');
+        const count = Math.max(0, Math.min(30, parseInt(nvCount, 10) || 0));
+        const secs = roundSeconds(nvRound);
+        const ev = await db.createEvent({ name, round: nvRound, round_seconds: secs, season_year: nvYear }, pin);
+        const eid = ev && ev[0] ? ev[0].id : '';
+        if (!eid) throw new Error('The competition was not created.');
+        const made = await db.createClasses(eid, { name, round: nvRound, round_seconds: secs }, cats, pin);
+        for (let k = 0; k < count; k++) await db.addWallBoulder(eid, 'B' + (k + 1), k, pin);
+        if (nvFill && made && made.length) {
+            const plan = planFill(ppl, made, nvYear, nvSrc === 'groups' ? groupMemberIds(ppl, nvGroups) : undefined);
+            for (const x of plan.perClass) await db.addEntries(x.comp.id, x.people.map((p) => ({ name: p.name, person_id: p.id })), 0, pin);
+            await ppl.reload();
+            const n = plan.perClass.reduce((k, x) => k + x.people.length, 0);
+            noteRef.current = ('Filled from ' + (nvSrc === 'groups' ? 'groups' : 'people') + ': ' + n + ' added' + (plan.unplaced.length ? ', ' + plan.unplaced.length + ' skipped (' + (nvSrc === 'groups' ? 'no class fits or missing details' : 'missing gender or birth year') + ')' : '') + '.');
+        }
+        if (made && made[0]) props.onPick(made[0].id);
+        setSub('setup');
+        setNvName(''); setNvRound(''); setNvAges([]); setNvG({}); setNvCount('4'); setNvSrc('all'); setNvGroups([]);
+    });
+    const setEventState = (eid: string, to: CompStatus) => {
+        const cls = comps.filter((c) => c.event_id === eid);
+        if (to === 'live') {
+            const ready = cls.filter((c) => (c.n_athletes || 0) > 0);
+            if (!ready.length) { setMsg({ kind: 'error', text: 'No class has athletes yet. Add athletes to the classes you want to run first.' }); return; }
+            void act('Competition is live. ' + ready.length + ' class' + (ready.length === 1 ? '' : 'es') + ' running.', async () => {
+                await db.setEventLive(ready.map((c) => c.id), true, pin);
+                const off = cls.filter((c) => c.is_active && !ready.includes(c)).map((c) => c.id);
+                if (off.length) await db.setEventLive(off, false, pin);
+                await db.setEventStatus(eid, 'live', pin);
+                const lists: Athlete[][] = [];
+                for (const c of cls) lists.push(await db.athletes(c.id));
+                let nextBib = 1 + Math.max(0, ...lists.flat().map((a) => a.bib || 0));
+                const updates: { id: string; bib: number }[] = [];
+                for (const l of lists) for (const a of l) if (a.bib == null) updates.push({ id: a.id, bib: nextBib++ });
+                if (updates.length) await db.assignBibs(updates, pin);
+            });
+            return;
+        }
+        void act(to === 'past' ? 'Competition ended. It is in the past comps now.' : 'Competition is in setup.', async () => {
+            const on = cls.filter((c) => c.is_active).map((c) => c.id);
+            if (on.length) await db.setEventLive(on, false, pin);
+            await db.setEventStatus(eid, to, pin);
+        });
+    };
+    const askStateEv = (eid: string, to: CompStatus) => {
+        if (to === 'past') { if (askEv !== eid) { setAskEv(eid); return; } setAskEv(''); }
+        setEventState(eid, to);
+    };
+    const duplicateEvent = (g: CompGroup, name: string, withAthletes: boolean, withBoulders: boolean) => void act('Copied. "' + name + '" is in Setup.', async () => {
+        const first = g.cls[0];
+        const classes = comps.filter((c) => c.event_id === g.eid);
+        const nid = await db.duplicateEvent({ eid: g.eid, round: g.round, round_seconds: first ? first.round_seconds : 240, classes }, name, withAthletes, withBoulders, pin);
+        if (nid) props.onPick(nid);
+        setSub('setup'); window.scrollTo(0, 0);
+    });
+    const hideEvent = (eid: string, v: boolean) => void act(v ? 'Hidden from the public.' : 'Visible to the public again.', () => db.setEventHidden(eid, v, pin));
+    const saveEventEdit = () => {
+        if (!curComp || !curComp.event_id) return;
+        const eid = curComp.event_id;
+        const cls = comps.filter((c) => c.event_id === eid);
+        const name = eeName.trim();
+        if (!name) { setMsg({ kind: 'error', text: 'Give the competition a name.' }); return; }
+        if (!eeRound) { setMsg({ kind: 'error', text: 'Pick a round.' }); return; }
+        const cats = AGES.filter((x) => eeAges.includes(x)).flatMap((x) => ['M', 'F', 'Mixed'].filter((g) => (eeG[x] || []).includes(g)).map((g) => x + ' ' + g));
+        if (!cats.length) { setMsg({ kind: 'error', text: 'Pick at least one age and gender.' }); return; }
+        const drop = cls.filter((c) => !cats.includes(c.category));
+        const blocked = drop.filter((c) => (c.n_athletes || 0) > 0);
+        if (blocked.length) { setMsg({ kind: 'error', text: blocked.map((c) => c.category).join(', ') + ' still has athletes. Remove them in that class first, or keep the class.' }); return; }
+        const have = cls.map((c) => c.category);
+        const add = cats.filter((x) => !have.includes(x));
+        const secs = roundSeconds(eeRound);
+        void act('Competition saved.', async () => {
+            if (name !== curComp.name || eeRound !== curComp.round) await db.updateEvent(eid, { name, round: eeRound, round_seconds: secs }, pin);
+            for (const c of drop) await db.deleteComp(c.id, pin);
+            if (add.length) await db.createClasses(eid, { name, round: eeRound, round_seconds: secs }, add, pin);
+            if (drop.some((c) => c.id === compId)) props.onPick(null);
+        });
+    };
+    const removeEvent = (eid: string) => {
+        if (askDelEv !== eid) { setAskDelEv(eid); return; }
+        setAskDelEv('');
+        void act('Competition deleted.', async () => {
+            const paths = (await db.wallBoulders(eid)).map((b) => b.image_path).filter((x): x is string => !!x);
+            for (const c of comps.filter((x) => x.event_id === eid)) await db.deleteComp(c.id, pin);
+            await db.deleteEventRows(eid, pin);
+            for (const pth of paths) if ((await db.imageUsers(pth)).length === 0) await deleteStored(pth, pin);
+            props.onPick(null);
+        });
+    };
     const createComp = () => void act('Comp created and live.', async () => {
         const name = nName.trim();
         if (!name) throw new Error('Give the comp a name.');
@@ -308,8 +657,8 @@ function CoachTab(props: { data: ReturnType<typeof useCompData>; images: Record<
         const id = made && made[0] ? made[0].id : '';
         if (!id) throw new Error('The comp was not created.');
         if (nCopy) {
-            const [as, bs] = await Promise.all([db.athletes(nCopy), db.boulders(nCopy)]);
-            if (as.length && nWithAth) await db.addAthletes(id, as.map((a) => a.name), 0, pin);
+            const [as, bs] = await Promise.all([db.athletes(nCopy), db.boulders(nCopy, (comps.find((c) => c.id === nCopy) || {} as Comp).event_id)]);
+            if (as.length && nWithAth) await db.addEntries(id, as.filter((a) => !!a.person_id).map((a) => ({ name: a.name, person_id: a.person_id as string })), 0, pin);
             for (const b of bs) await db.addBoulder(id, b.name, b.image_path, b.order_index, pin);
         }
         if (!nCopy) for (let k = 0; k < 4; k++) await db.addBoulder(id, 'B' + (k + 1), null, k, pin);
@@ -329,12 +678,6 @@ function CoachTab(props: { data: ReturnType<typeof useCompData>; images: Record<
     });
     const toggleComp = (c: Comp) => void act(c.is_active ? 'Comp ended, it left the live view.' : 'Now live for everyone.', () => db.setLive(c.id, !c.is_active, pin));
     const toggleLive = () => void act(curComp && curComp.is_active ? 'Taken off the live view.' : 'Now live for everyone.', () => db.setLive(compId, !(curComp && curComp.is_active), pin));
-    const duplicate = () => {
-        if (!curComp) return;
-        setNName(curComp.name); setNCat(curComp.category); setNRound(curComp.round || ''); setNCopy(curComp.id); setNWithAth(true);
-        setSub('comps');
-        setMsg({ kind: 'info', text: 'Everything is copied: name, category, round, athletes and boulders. Change anything you want below, then create the copy.' });
-    };
     const removeComp = () => void act('Comp deleted.', async () => {
         const paths = boulders.map((b) => b.image_path).filter((x): x is string => !!x);
         await db.deleteComp(compId, pin);
@@ -342,43 +685,106 @@ function CoachTab(props: { data: ReturnType<typeof useCompData>; images: Record<
         setConfirmClear(false); props.onPick(null);
     });
 
+    const curC = comps.find((c) => c.id === compId);
+    const entries: { key: string; label: string; status: CompStatus; first: string }[] = [];
+    for (const c of comps.slice().reverse()) {
+        const key = c.event_id ? 'e:' + c.event_id : c.id;
+        if (entries.some((e) => e.key === key)) continue;
+        const sib = c.event_id ? comps.filter((x) => x.event_id === c.event_id) : [c];
+        const st: CompStatus = c.event_id ? (sib.some((x) => x.is_active) ? 'live' : evStatus(c) === 'live' ? 'past' : evStatus(c)) : evStatus(c);
+        entries.push({ key, label: c.event_id ? c.name + ' · ' + c.round : compLabel(c), status: st, first: (sib.find((x) => !x.hidden) || sib[0]).id });
+    }
+    const curKey = curC ? (curC.event_id ? 'e:' + curC.event_id : curC.id) : '';
+    const curEntry = entries.find((e) => e.key === curKey);
+    const sibs = curC && curC.event_id ? comps.filter((c) => c.event_id === curC.event_id) : [];
+    const [bibList, setBibList] = useState<Athlete[]>([]);
+    const [bibOpen, setBibOpen] = useState(false);
+    React.useEffect(() => {
+        let dead = false;
+        if (!evId) { setBibList([]); return; }
+        void db.eventAthletes(sibs.map((c) => c.id)).then((all) => { if (!dead) setBibList(all.filter((a) => a.bib != null).sort((x, y) => (x.bib || 0) - (y.bib || 0))); });
+        return () => { dead = true; };
+    }, [evId, compId, athletes, comps]); // eslint-disable-line react-hooks/exhaustive-deps
+    const catOf = (cid: string) => { const c = comps.find((x) => x.id === cid); return c ? c.category : ''; };
+    const locked = !!(curC && curC.event_id && curEntry && curEntry.status === 'past');
+    const stLabel: Record<CompStatus, string> = { setup: 'Setup', live: 'Live', past: 'Past' };
     const picker = comps.length > 0 && (
-        <div className="bc-card"><h3 className="bc-h">Comp</h3>
-            <select className="bc-input" value={compId} onChange={(e) => { props.onPick(e.target.value); setConfirmClear(false); setAskEnd(false); }} aria-label="Comp you are working on">
-                {comps.some((c) => c.is_active) && <optgroup label="Live">{comps.filter((c) => c.is_active).slice().reverse().map((c) => <option key={c.id} value={c.id}>{compLabel(c)} · live</option>)}</optgroup>}
-                {comps.some((c) => !c.is_active) && <optgroup label="Past">{comps.filter((c) => !c.is_active).slice().reverse().map((c) => <option key={c.id} value={c.id}>{compLabel(c)}</option>)}</optgroup>}
+        <div className="bc-card"><h3 className="bc-h">Competition</h3>
+            <select className="bc-input" value={curKey} onChange={(e) => { const en = entries.find((x) => x.key === e.target.value); if (en) props.onPick(en.first); setConfirmClear(false); setAskEnd(false); }} aria-label="Competition you are working on">
+                {(['setup', 'live', 'past'] as const).filter((st) => entries.some((e) => e.status === st)).map((st) => <optgroup key={st} label={stLabel[st]}>{entries.filter((e) => e.status === st).map((e) => <option key={e.key} value={e.key}>{e.label}</option>)}</optgroup>)}
             </select>
+            {curC && curC.event_id && curEntry && (
+                <div className="bc-row bc-nowrap" style={{ alignItems: 'center' }}>
+                    <span className={'bc-state bc-state-' + curEntry.status}>{stLabel[curEntry.status]}</span>
+                    <span className="bc-grow" />
+                    {curEntry.status === 'live'
+                        ? <button type="button" className={'bc-btn bc-btn-end' + (askEv === curC.event_id ? ' bc-btn-end-ask' : '')} disabled={busy} onClick={() => askStateEv(curC.event_id as string, 'past')}>{askEv === curC.event_id ? 'End?' : 'End'}</button>
+                        : <button type="button" className="bc-btn bc-btn-golive" disabled={busy} onClick={() => askStateEv(curC.event_id as string, curEntry.status === 'past' ? 'setup' : 'live')}>{curEntry.status === 'past' ? 'Back to setup' : 'Set live'}</button>}
+                </div>)}
+            {locked && <span className="bc-muted">Ended and locked. Back to setup to edit it.</span>}
+            {curC && curC.event_id && curEntry && curEntry.status === 'setup' && <span className="bc-muted">In setup. Only you see it.</span>}
+            {sibs.length > 0 && <>
+                <div className="bc-row">{sibs.map((c) => <button type="button" key={c.id} className={'bc-chip' + (c.id === compId ? ' bc-chip-on' : '')} onClick={() => { props.onPick(c.id); setConfirmClear(false); setAskEnd(false); }}>{c.category} · {c.n_athletes || 0}</button>)}</div>
+            </>}
         </div>);
     const subtabs = (
-        <div className="bc-tabs" role="tablist" aria-label="Coach sections">
-            {(['setup', 'comps'] as const).map((k) => (
-                <button type="button" role="tab" key={k} aria-selected={sub === k} className={'bc-tab' + (sub === k ? ' bc-tab-on' : '')} onClick={() => setSub(k)}>{k === 'setup' ? 'Setup' : 'Comps'}</button>))}
+        <div className="bc-tabs" role="tablist" aria-label="Admin sections">
+            {(['setup', 'create', 'comps', 'people'] as const).map((k) => (
+                <button type="button" role="tab" key={k} aria-selected={sub === k} className={'bc-tab' + (sub === k ? ' bc-tab-on' : '')} onClick={() => setSub(k)}>{k === 'setup' ? 'Setup' : k === 'create' ? 'Create' : k === 'comps' ? 'Comps' : 'People'}</button>))}
         </div>);
 
+    const judgeCard = (
+        <div className="bc-card"><h3 className="bc-h">Judge code</h3>
+                {evId ? <>
+                    <span className="bc-muted">{jCode === null ? 'Loading…' : jCode ? 'Judges of ' + (curComp ? curComp.name : '') + ' use this code. It works for every class of this comp and only for this comp:' : 'No code yet. Save one below.'}</span>
+                    {jCode && <div className="bc-jcode">{jCode}</div>}
+                    <div className="bc-row">
+                        <input className="bc-input bc-grow" inputMode="numeric" maxLength={4} placeholder="New 4 digit code" value={jNew} onChange={(e) => setJNew(e.target.value.replace(/\D/g, '').slice(0, 4))} />
+                        <button type="button" className="bc-btn bc-btn-act" disabled={busy || jNew.length !== 4} onClick={() => void act('Judge code saved. The old code stopped working.', async () => { await db.setEventJudgeCode(evId, jNew, pin); setJCode(jNew); setJNew(''); })}>Save</button>
+                    </div>
+                </> : <span className="bc-muted">Pick a competition above to see its judge code.</span>}
+                <label className="bc-muted bc-check"><input type="checkbox" checked={tShow} disabled={busy} onChange={(e) => { const v = e.target.checked; void act(v ? 'Timer shown in the judge console.' : 'Timer hidden in the judge console.', async () => { await db.setShowTimer(v, pin); setTShow(v); }); }} /> Display timer in judge console</label>
+        </div>
+    );
     return (
         <>
             {msg && <Banner kind={msg.kind}>{msg.text}</Banner>}
             {subtabs}
-            {sub !== 'comps' && picker}
-            {sub !== 'comps' && comps.length === 0 && <Banner kind="info">No comps yet. Create one under Comps.</Banner>}
+            {sub === 'people' && <PeopleTab ppl={ppl} pin={pin} onChanged={() => void data.refresh()} onProfile={props.onProfile} />}
+            {sub === 'setup' && picker}
+            {sub === 'setup' && compId && evId && bibList.length > 0 && (
+            <div className="bc-card">
+                <div className="bc-row" style={{ justifyContent: 'space-between' }}>
+                    <h3 className="bc-h">Bib list ({bibList.length})</h3>
+                    <button type="button" className="bc-mini" style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }} aria-expanded={bibOpen} aria-label={bibOpen ? 'Hide bib list' : 'Show bib list'} onClick={() => setBibOpen(!bibOpen)}>
+                        <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true" style={{ display: 'block' }}><path d={bibOpen ? 'M2 8 L6 4 L10 8' : 'M2 4 L6 8 L10 4'} stroke="currentColor" strokeWidth="1.8" fill="none" strokeLinecap="round" strokeLinejoin="round" /></svg>
+                    </button>
+                </div>
+                {bibOpen && bibList.map((a) => (
+                    <div className="bc-list-item" key={a.id}>
+                        <span className="bc-muted">{a.bib}</span><span className="bc-list-name">{a.name}</span>
+                        <span className="bc-muted">{catOf(a.comp_id || '')}</span>
+                    </div>))}
+            </div>)}
+            {sub === 'setup' && comps.length === 0 && <Banner kind="info">No comps yet. Create one under Comps.</Banner>}
+
 
 
             {sub === 'setup' && compId && (<>
+            {evId && !locked && sibs.length > 0 && curC && <FillFromPeople ppl={ppl} classes={sibs} season={seasonOf(curC)} busy={busy} onSeason={(y) => void act('Season year set to ' + y + '.', () => db.setSeasonYear(evId, y, pin))} onApply={applyFill} />}
             <div className="bc-card"><h3 className="bc-h">Athletes ({athletes.length})</h3>
                 {athletes.map((a, i) => (
                     <div className="bc-list-item" key={a.id}>
                         <span className="bc-muted">{i + 1}</span><span className="bc-list-name">{a.name}</span>
-                        <button type="button" className="bc-mini" disabled={busy || i === 0} onClick={() => move(i, -1)} aria-label="Move up">↑</button>
+                        {!locked && <><button type="button" className="bc-mini" disabled={busy || i === 0} onClick={() => move(i, -1)} aria-label="Move up">↑</button>
                         <button type="button" className="bc-mini" disabled={busy || i === athletes.length - 1} onClick={() => move(i, 1)} aria-label="Move down">↓</button>
-                        <button type="button" className="bc-mini" disabled={busy} onClick={() => void act('Athlete removed.', () => db.remove('athletes', a.id, pin))} aria-label={'Remove ' + a.name}>✕</button>
+                        <button type="button" className="bc-mini" disabled={busy} onClick={() => void act('Athlete removed.', () => db.remove('athletes', a.id, pin))} aria-label={'Remove ' + a.name}>✕</button></>}
                     </div>))}
-                <textarea className="bc-textarea" placeholder="Names, one per line" value={names} onChange={(e) => setNames(e.target.value)} />
-                <div className="bc-row">
-                    <button type="button" className="bc-btn bc-btn-primary" disabled={busy || !names.trim()} onClick={addAthletes}>Add athletes</button>
-                    <button type="button" className="bc-btn bc-btn-ghost" disabled={busy || athletes.length < 2} onClick={shuffle}>Shuffle order</button>
-                </div>
+                {!locked && <AddAthlete ppl={ppl} inComp={new Set(athletes.map((a) => a.person_id).filter((x): x is string => !!x))} busy={busy} onAddPeople={addPeople} onCreate={addNewPeople} />}
+                {!locked && <button type="button" className="bc-btn bc-btn-ghost" disabled={busy || athletes.length < 2} onClick={shuffle}>Shuffle order</button>}
             </div>
 
+            {!evId && (<>
             <div className="bc-card"><h3 className="bc-h">Boulders ({boulders.length})</h3>
                 {boulders.map((b, i) => (
                     <div className="bc-brow" key={b.id}>
@@ -393,18 +799,76 @@ function CoachTab(props: { data: ReturnType<typeof useCompData>; images: Record<
                         </div>
                         <input className="bc-input bc-bname" key={b.id + '|' + b.name} defaultValue={b.name} aria-label={'Name of boulder ' + (i + 1)} onBlur={(e) => renameB(b, e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter') (e.target as HTMLInputElement).blur(); }} />
                     </div>))}
-                {boulders.length > 0 && <span className="bc-muted">Tap a thumbnail to add or replace its photo. Edit a name in place.</span>}
                 <button type="button" className="bc-btn bc-btn-secondary" disabled={busy} onClick={() => addBoulders(boulders.length === 0 ? 4 : 1)}>{boulders.length === 0 ? '+ Add 4 boulders' : '+ Add boulder'}</button>
             </div>
+            </>)}
+            {evId && locked && <div className="bc-card"><h3 className="bc-h">Boulders in this class ({links.filter((id) => wall.some((b) => b.id === id)).length} of {wall.length})</h3><span className="bc-muted">{wall.filter((b) => links.includes(b.id)).map((b) => b.name).join(', ') || 'None'}</span></div>}
+            {evId && !locked && (<>
+            <div className="bc-card">
+                <div className="bc-row bc-nowrap" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
+                    <h3 className="bc-h">Boulders in this class ({links.filter((id) => wall.some((b) => b.id === id)).length} of {wall.length})</h3>
+                    {wall.length > 0 && <button type="button" className="bc-mini bc-mini-text" disabled={busy || wall.every((b) => links.includes(b.id))} onClick={linkAll}>Select all</button>}
+                </div>
+                {wall.length === 0 && <span className="bc-muted">The wall has no boulders yet. Add them in the card below.</span>}
+                <div className="bc-pickgrid">
+                    {wall.map((b) => { const on = links.includes(b.id); const sc = results.some((r) => r.boulder_id === b.id); return (
+                        <button type="button" key={b.id} aria-pressed={on} disabled={busy} title={sc ? b.name + ' has scores in this class' : b.name} className={'bc-chip bc-pick' + (on ? ' bc-chip-on' : '') + (on && sc ? ' bc-pick-scored' : '')} onClick={() => toggleLink(b)}>
+                            {b.name}
+                        </button>); })}
+                </div>
+                <span className="bc-muted">Blue boulders have scores and can not be removed.</span>
+            </div>
+            <div className="bc-card"><h3 className="bc-h">Wall boulders ({wall.length})</h3>
+                <span className="bc-muted">{curComp ? curComp.name : ''}: created once, shared by all its classes.</span>
+                {wall.map((b, i) => (
+                    <div className="bc-brow" key={b.id}>
+                        <label className="bc-thumbwrap" aria-label={'Photo for ' + b.name}>
+                            {b.image_path && wallImages[b.image_path] ? <img className="bc-thumb" src={wallImages[b.image_path]} alt="" /> : <span className="bc-thumb bc-thumb-empty">+ photo</span>}
+                            <input type="file" accept="image/*" className="bc-hidden" disabled={busy} onChange={(e) => { photoW(b, e.target.files && e.target.files[0] ? e.target.files[0] : null); e.target.value = ''; }} />
+                        </label>
+                        <div className="bc-bbtns">
+                            <button type="button" className="bc-mini bc-mini-s" disabled={busy || i === 0} onClick={() => moveW(i, -1)} aria-label="Move up">↑</button>
+                            <button type="button" className="bc-mini bc-mini-s" disabled={busy || i === wall.length - 1} onClick={() => moveW(i, 1)} aria-label="Move down">↓</button>
+                            <button type="button" className="bc-mini bc-mini-s" disabled={busy} onClick={() => removeW(b)} aria-label={'Remove ' + b.name}>✕</button>
+                        </div>
+                        <input className="bc-input bc-bname" key={b.id + '|' + b.name} defaultValue={b.name} aria-label={'Name of wall boulder ' + (i + 1)} onBlur={(e) => renameW(b, e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter') (e.target as HTMLInputElement).blur(); }} />
+                    </div>))}
+                {wall.length > 0 && <span className="bc-muted">Tap a thumbnail to add or replace its photo. Edit a name in place. Changes show in every class.</span>}
+                <button type="button" className="bc-btn bc-btn-secondary" disabled={busy} onClick={() => addWall(1)}>+ Add boulder to the wall</button>
+            </div>
+            </>)}
 
-            {curComp && (
+
+            {curComp && evId && !locked && (
+                <div className="bc-card"><h3 className="bc-h">Edit competition</h3>
+                    <input className="bc-input" placeholder="Name" value={eeName} onChange={(e) => setEeName(e.target.value)} aria-label="Competition name" />
+                    <div className="bc-seg" role="group" aria-label="Round">
+                        {['Quali', 'Semi', 'Final'].map((r) => <button type="button" key={r} className={'bc-chip' + (eeRound === r ? ' bc-chip-on' : '')} aria-pressed={eeRound === r} onClick={() => setEeRound(r)}>{r}</button>)}
+                    </div>
+                    <span className="bc-muted">Age categories</span>
+                    <div className="bc-row">
+                        {AGES.map((a) => <button type="button" key={a} className={'bc-chip' + (eeAges.includes(a) ? ' bc-chip-on' : '')} aria-pressed={eeAges.includes(a)} onClick={() => setEeAges(eeAges.includes(a) ? eeAges.filter((x) => x !== a) : [...eeAges, a])}>{a}</button>)}
+                    </div>
+                    {AGES.filter((a) => eeAges.includes(a)).map((a) => (
+                        <div className="bc-row bc-nowrap" key={a} style={{ alignItems: 'center' }}>
+                            <b style={{ minWidth: 64 }}>{a}</b>
+                            <div className="bc-seg bc-grow" role="group" aria-label={'Genders for ' + a}>
+                                {['M', 'F', 'Mixed'].map((g) => { const on = (eeG[a] || []).includes(g); return <button type="button" key={g} className={'bc-chip' + (on ? ' bc-chip-on' : '')} aria-pressed={on} onClick={() => setEeG({ ...eeG, [a]: on ? (eeG[a] || []).filter((x) => x !== g) : [...(eeG[a] || []), g] })}>{g}</button>; })}
+                            </div>
+                        </div>))}
+                    <span className="bc-muted">Untick a class to remove it (only if it has no athletes). New classes start empty.</span>
+                    <button type="button" className="bc-btn bc-btn-primary" disabled={busy} onClick={saveEventEdit}>Save competition</button>
+                    <button type="button" className="bc-btn bc-btn-act" disabled={busy} onClick={() => hideEvent(evId, !curComp.ev_hidden)}>{curComp.ev_hidden ? 'Private' : 'Public'}</button>
+                    <button type="button" className="bc-btn bc-btn-danger" disabled={busy} onClick={() => removeEvent(evId)}>{askDelEv === evId ? 'Sure? Delete competition and all its classes' : 'Delete competition'}</button>
+                </div>)}
+            {curComp && !evId && (
                 <div className="bc-card"><h3 className="bc-h">This comp</h3>
                     <span className="bc-muted">Editing: {compLabel(curComp)}{curComp.is_active ? ' (live)' : ''}</span>
                     <input className="bc-input" placeholder="Name" value={eName} onChange={(e) => setEName(e.target.value)} />
                     <CompFields cat={eCat} setCat={setECat} round={eRound} setRound={setERound} />
+                    {evId && <label className="bc-muted bc-check"><input type="checkbox" checked={!!curComp.hidden} disabled={busy} onChange={(e) => { const v = e.target.checked; void act(v ? 'Class hidden.' : 'Class visible.', () => db.patch('comps', compId, v ? { hidden: true, is_active: false } : { hidden: false }, pin)); }} /> Hide this class (kept out of the lists and the competition live button)</label>}
                     <div className="bc-row bc-nowrap bc-three">
                         <button type="button" className="bc-btn bc-btn-act" disabled={busy} onClick={saveComp}>Save</button>
-                        <button type="button" className="bc-btn bc-btn-act" disabled={busy} onClick={duplicate}>Duplicate</button>
                     </div>
                     {!confirmClear ? (
                         <div className="bc-row bc-nowrap bc-three">
@@ -420,33 +884,55 @@ function CoachTab(props: { data: ReturnType<typeof useCompData>; images: Record<
 
             </>)}
 
-            {sub === 'comps' && (<>
-            <div className="bc-card"><h3 className="bc-h">New comp</h3>
-                <input className="bc-input" placeholder="Name, e.g. Spring cup" value={nName} onChange={(e) => setNName(e.target.value)} />
-                <CompFields cat={nCat} setCat={setNCat} round={nRound} setRound={setNRound} />
-                <select className="bc-input" value={nCopy} onChange={(e) => setNCopy(e.target.value)} aria-label="Copy boulders from">
-                    <option value="">Start empty</option>
-                    {comps.slice().reverse().map((c) => <option key={c.id} value={c.id}>Copy from: {compLabel(c)}</option>)}
-                </select>
-                {nCopy && <label className="bc-muted bc-check"><input type="checkbox" checked={nWithAth} onChange={(e) => setNWithAth(e.target.checked)} /> Copy the athletes too (boulders are always copied)</label>}
-                <button type="button" className="bc-btn bc-btn-primary" disabled={busy || !nName.trim() || !CAT_RE.test(nCat) || !nRound} onClick={createComp}>Create comp and set live</button>
-                <span className="bc-muted">Other live comps stay live. Nothing is deleted.</span>
-            </div>
+            {sub === 'setup' && judgeCard}
 
-            <div className="bc-card"><h3 className="bc-h">Judge code</h3>
-                <span className="bc-muted">{jCode === null ? 'Loading…' : jCode ? 'One code for all judges and all live comps:' : 'No code yet. Judges can not get in until you set one.'}</span>
-                {jCode && <div className="bc-jcode">{jCode}</div>}
-                <div className="bc-row">
-                    <input className="bc-input bc-grow" inputMode="numeric" maxLength={4} placeholder="New 4 digit code" value={jNew} onChange={(e) => setJNew(e.target.value.replace(/\D/g, '').slice(0, 4))} />
-                    <button type="button" className="bc-btn bc-btn-act" disabled={busy || jNew.length !== 4} onClick={() => void act('Judge code saved. The old code stopped working.', async () => { await db.setJudgeCode(jNew, pin); setJCode(jNew); setJNew(''); })}>Save</button>
+            {sub === 'create' && (<>
+            <div className="bc-card"><h3 className="bc-h">New competition</h3>
+                <input className="bc-input" placeholder="Name, e.g. Spring cup" value={nvName} onChange={(e) => setNvName(e.target.value)} />
+                <div className="bc-seg" role="group" aria-label="Round">
+                    {['Quali', 'Semi', 'Final'].map((r) => <button type="button" key={r} className={'bc-chip' + (nvRound === r ? ' bc-chip-on' : '')} aria-pressed={nvRound === r} onClick={() => setNvRound(r)}>{r}</button>)}
                 </div>
-                <label className="bc-muted bc-check"><input type="checkbox" checked={tShow} disabled={busy} onChange={(e) => { const v = e.target.checked; void act(v ? 'Timer shown in the judge console.' : 'Timer hidden in the judge console.', async () => { await db.setShowTimer(v, pin); setTShow(v); }); }} /> Display timer in judge console</label>
-                <span className="bc-muted">Judges enter this once, then pick the live comp to judge. Changing it locks out the old code.</span>
+                <span className="bc-muted">Age categories</span>
+                <div className="bc-row">
+                    {AGES.map((a) => <button type="button" key={a} className={'bc-chip' + (nvAges.includes(a) ? ' bc-chip-on' : '')} aria-pressed={nvAges.includes(a)} onClick={() => setNvAges(nvAges.includes(a) ? nvAges.filter((x) => x !== a) : [...nvAges, a])}>{a}</button>)}
+                </div>
+                {AGES.filter((a) => nvAges.includes(a)).map((a) => (
+                    <div className="bc-row bc-nowrap" key={a} style={{ alignItems: 'center' }}>
+                        <b style={{ minWidth: 64 }}>{a}</b>
+                        <div className="bc-seg bc-grow" role="group" aria-label={'Genders for ' + a}>
+                            {['M', 'F', 'Mixed'].map((g) => { const on = (nvG[a] || []).includes(g); return <button type="button" key={g} className={'bc-chip' + (on ? ' bc-chip-on' : '')} aria-pressed={on} onClick={() => setNvG({ ...nvG, [a]: on ? (nvG[a] || []).filter((x) => x !== g) : [...(nvG[a] || []), g] })}>{g}</button>; })}
+                        </div>
+                    </div>))}
+                <div className="bc-row bc-nowrap" style={{ alignItems: 'center' }}>
+                    <span className="bc-muted bc-grow">Boulders on the wall</span>
+                    <input className="bc-input" style={{ width: 80 }} inputMode="numeric" value={nvCount} onChange={(e) => setNvCount(e.target.value.replace(/\D/g, '').slice(0, 2))} aria-label="Boulders on the wall" />
+                </div>
+                <div className="bc-row bc-nowrap" style={{ alignItems: 'center' }}>
+                    <span className="bc-muted bc-grow">Season year (for ages)</span>
+                    <button type="button" className="bc-mini" onClick={() => setNvYear(nvYear - 1)} aria-label="Previous year">−</button>
+                    <b style={{ minWidth: 48, textAlign: 'center' }}>{nvYear}</b>
+                    <button type="button" className="bc-mini" onClick={() => setNvYear(nvYear + 1)} aria-label="Next year">+</button>
+                </div>
+                <label className="bc-muted bc-check"><input type="checkbox" checked={nvFill} onChange={(e) => setNvFill(e.target.checked)} /> Fill the classes with people who fit (by gender and birth year)</label>
+                {nvFill && <>
+                    <div className="bc-seg" role="group" aria-label="Fill source">
+                        <button type="button" className={'bc-chip' + (nvSrc === 'all' ? ' bc-chip-on' : '')} aria-pressed={nvSrc === 'all'} onClick={() => setNvSrc('all')}>Everyone who fits</button>
+                        <button type="button" className={'bc-chip' + (nvSrc === 'groups' ? ' bc-chip-on' : '')} aria-pressed={nvSrc === 'groups'} onClick={() => setNvSrc('groups')}>Selected groups</button>
+                    </div>
+                    {nvSrc === 'groups' && <>
+                        {ppl.groups.length === 0 && <span className="bc-muted">No groups yet. Create them in Admin, People, Groups.</span>}
+                        <div className="bc-row">{ppl.groups.map((g) => { const on = nvGroups.includes(g.id); return <button type="button" key={g.id} aria-pressed={on} className={'bc-chip' + (on ? ' bc-chip-on' : '')} onClick={() => setNvGroups(on ? nvGroups.filter((x) => x !== g.id) : [...nvGroups, g.id])}>{g.name}</button>; })}</div>
+                    </>}
+                </>}
+                <button type="button" className="bc-btn bc-btn-primary" disabled={busy || !nvName.trim() || !nvRound || !nvAges.some((a) => (nvG[a] || []).length > 0) || (nvFill && nvSrc === 'groups' && nvGroups.length === 0)} onClick={createEvent}>Create competition</button>
+                <span className="bc-muted">Classes without athletes stay out of Results.</span>
             </div>
 
-            <CompList comps={comps.filter((c) => c.is_active)} title="Live comps" compId={compId} busy={busy} onToggle={toggleComp} onPick={(id) => { props.onPick(id); setSub('setup'); }}
-                />
-            <CompList comps={comps.filter((c) => !c.is_active)} title="Past comps" compId={compId} busy={busy} onToggle={toggleComp} onPick={(id) => { props.onPick(id); setSub('setup'); }} />
+
+            </>)}
+
+            {sub === 'comps' && (<>
+            <CoachCompsTab comps={comps} busy={busy} askEnd={askEv} askDel={askDelEv} onOpen={(id) => { props.onPick(id); setSub('setup'); window.scrollTo(0, 0); }} onState={askStateEv} onHide={hideEvent} onDelete={removeEvent} onLegacy={toggleComp} onDuplicate={duplicateEvent} />
             <div className="bc-card"><h3 className="bc-h">Connection</h3>
                 <button type="button" className="bc-btn bc-btn-secondary" disabled={busy} onClick={test}>Test connection</button></div>
             </>)}
@@ -454,13 +940,90 @@ function CoachTab(props: { data: ReturnType<typeof useCompData>; images: Record<
     );
 }
 
+
+type ProfRow = { comp: Comp; rank: number; points: number; tops: number; zones: number; flashes: number };
+function ProfileView(props: { personId: string; comps: Comp[]; pin: string; onBack: () => void }) {
+    const [person, setPerson] = useState<Person | null>(null);
+    const [priv, setPriv] = useState<PersonPriv | null>(null);
+    const [rows, setRows] = useState<ProfRow[]>([]);
+    const [loading, setLoading] = useState(true);
+    const [error, setError] = useState('');
+    useState(() => { window.scrollTo(0, 0); });
+    React.useEffect(() => {
+        let dead = false;
+        (async () => {
+            try {
+                const pid = props.personId;
+                const [ps, es] = await Promise.all([db.person(pid), db.entriesFor(pid)]);
+                let pv: PersonPriv[] = [];
+                try { pv = (await db.peoplePriv(props.pin)).filter((x) => x.person_id === pid); } catch { pv = []; }
+                if (dead) return;
+                setPerson(ps[0] || null);
+                setPriv(pv[0] || null);
+                const byComp = new Map(props.comps.map((c) => [c.id, c]));
+                const pub = es.map((e) => ({ e, c: byComp.get(e.comp_id) })).filter((x): x is { e: Entry; c: Comp } => !!x.c && isPublicComp(x.c));
+                const out: ProfRow[] = [];
+                for (const { e, c } of pub) {
+                    const [as, rs] = await Promise.all([db.athletes(c.id), db.results(c.id)]);
+                    if (dead) return;
+                    const row = computeRanking(as, rs).find((r) => r.athlete.id === e.id);
+                    if (row) out.push({ comp: c, rank: row.rank, points: row.points, tops: row.tops, zones: row.zones, flashes: rs.filter((x) => x.athlete_id === e.id && x.top && x.attempts_to_top === 1).length });
+                }
+                out.sort((a, b) => (a.comp.created_at < b.comp.created_at ? -1 : 1));
+                setRows(out);
+                setError('');
+            } catch (e) { if (!dead) setError(e instanceof Error ? e.message : String(e)); }
+            if (!dead) setLoading(false);
+        })();
+        return () => { dead = true; };
+    }, [props.personId, props.pin]);
+    const totT = rows.reduce((n, r) => n + r.tops, 0);
+    const totZ = rows.reduce((n, r) => n + r.zones, 0);
+    const totF = rows.reduce((n, r) => n + r.flashes, 0);
+    const avg = rows.length ? rows.reduce((n, r) => n + r.points, 0) / rows.length : 0;
+    const det = [priv && priv.gender, priv && priv.birth_year, priv && priv.club].filter(Boolean).join(' · ');
+    return (
+        <>
+            <button type="button" className="bc-btn bc-btn-ghost" onClick={props.onBack}>← Back</button>
+            {loading && <div className="bc-card"><span className="bc-muted">Loading profile…</span></div>}
+            {error && <Banner kind="error">{error}</Banner>}
+            {!loading && !error && !person && <div className="bc-card"><Banner kind="info">This athlete is not linked to a person anymore.</Banner></div>}
+            {person && <>
+                <div className="bc-card">
+                    <h3 className="bc-h">{person.name}</h3>
+                    <span className="bc-muted">{det || 'No details yet.'}</span>
+                </div>
+                <div className="bc-card"><h3 className="bc-h">Totals</h3>
+                    <div className="bc-stats">
+                        <span><b>{rows.length}</b><small>comps</small></span>
+                        <span><b>{totT}</b><small>tops</small></span>
+                        <span><b>{totZ}</b><small>zones</small></span>
+                        <span><b>{totF}</b><small>flashes</small></span>
+                        <span><b>{avg.toFixed(1)}</b><small>avg pts</small></span>
+                    </div>
+                </div>
+                <div className="bc-card"><h3 className="bc-h">Comp history</h3>
+                    {rows.length === 0 && <span className="bc-muted">No comps yet.</span>}
+                    {rows.map((r) => (
+                        <div className="bc-list-item" key={r.comp.id}>
+                            <span className="bc-muted">#{r.rank}</span>
+                            <span className="bc-list-name">{compLabel(r.comp)}<small className="bc-sub">{new Date(r.comp.created_at).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' })}</small></span>
+                            <span className="bc-muted">{r.points.toFixed(1)} pts · {r.tops}t {r.zones}z</span>
+                        </div>))}
+                </div>
+            </>}
+        </>
+    );
+}
+
 export function App() {
-    const [tab, setTab] = useState<'view' | 'judge' | 'coach'>('view');
+    const [tab, setTab] = useState<'view' | 'history' | 'judge' | 'coach'>('view');
     const [pin, setPin] = useState('');
     const [unlocked, setUnlocked] = useState(false);
     const [pinMsg, setPinMsg] = useState('');
     const [pick, setPick] = useState<string | null>(null);
-    const data = useCompData(3000, pick);
+    const [profileId, setProfileId] = useState('');
+    const data = useCompData(3000, pick, tab === 'view');
     const images = useImages(data.boulders);
 
     const unlock = async () => {
@@ -473,21 +1036,25 @@ export function App() {
         <FileCard>
             <div className="bc-app">
                 <h1 className="bc-title">CDM Comps</h1>
+                {profileId ? <ProfileView personId={profileId} comps={data.comps} pin={pin} onBack={() => setProfileId('')} /> : (<>
                 <div className="bc-tabs" role="tablist">
-                    <button type="button" role="tab" className={'bc-tab' + (tab === 'view' ? ' bc-tab-on' : '')} onClick={() => setTab('view')}>Live view</button>
+                    <button type="button" role="tab" className={'bc-tab' + (tab === 'view' ? ' bc-tab-on' : '')} onClick={() => setTab('view')}>Results</button>
+                    <button type="button" role="tab" className={'bc-tab' + (tab === 'history' ? ' bc-tab-on' : '')} onClick={() => setTab('history')}>Comps</button>
                     <button type="button" role="tab" className={'bc-tab' + (tab === 'judge' ? ' bc-tab-on' : '')} onClick={() => setTab('judge')}>Judge</button>
-                    <button type="button" role="tab" className={'bc-tab' + (tab === 'coach' ? ' bc-tab-on' : '')} onClick={() => setTab('coach')}>Coach</button>
+                    <button type="button" role="tab" className={'bc-tab' + (tab === 'coach' ? ' bc-tab-on' : '')} onClick={() => setTab('coach')}>Admin</button>
                 </div>
                 {tab === 'view' && <ViewTab data={data} images={images} onPick={(id) => setPick(id)} />}
+                {tab === 'history' && <HistoryTab comps={data.comps} onOpen={(id) => { setPick(id); setTab('view'); window.scrollTo(0, 0); }} />}
                 {tab === 'judge' && <JudgeTab data={data} onPick={setPick} />}
                 {tab === 'coach' && !unlocked && (
-                    <div className="bc-card"><h3 className="bc-h">Coach code</h3>
+                    <div className="bc-card"><h3 className="bc-h">Admin code</h3>
                         <input className="bc-input bc-jin" type="password" inputMode="numeric" pattern="[0-9]*" autoComplete="off" placeholder="••••" value={pin} onChange={(e) => setPin(e.target.value)}
                             onKeyDown={(e) => { if (e.key === 'Enter') void unlock(); }} />
-                        <button type="button" className="bc-btn bc-btn-primary" disabled={!pin} onClick={() => void unlock()}>Open coach tools</button>
+                        <button type="button" className="bc-btn bc-btn-primary" disabled={!pin} onClick={() => void unlock()}>Open admin tools</button>
                         {pinMsg && <Banner kind={pinMsg === 'Checking…' ? 'info' : 'error'}>{pinMsg}</Banner>}
-                        <span className="bc-muted">Kept in memory only. You enter it again after a reload.</span></div>)}
-                {tab === 'coach' && unlocked && <CoachTab data={data} images={images} pin={pin} onPick={setPick} />}
+                        </div>)}
+                {tab === 'coach' && unlocked && <CoachTab data={data} images={images} pin={pin} onPick={setPick} onProfile={(id) => setProfileId(id)} />}
+                </>)}
             </div>
         </FileCard>
     );

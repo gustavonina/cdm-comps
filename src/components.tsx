@@ -5,18 +5,18 @@ export function Banner(props: { kind: 'error' | 'ok' | 'info'; children: React.R
     return <div className={'bc-banner bc-banner-' + props.kind} role="status">{props.children}</div>;
 }
 
-export function LiveHeader(props: { loadedAt: Date | null; error: string }) {
+export function LiveHeader(props: { loadedAt: Date | null; error: string; isLive?: boolean }) {
     return (
         <div className="bc-livebar">
             <span className={'bc-dot' + (props.error ? ' bc-dot-off' : '')} aria-hidden="true" />
             <span className="bc-livebar-text">
-                {props.error ? 'Connection problem' : props.loadedAt ? 'Live · updated ' + props.loadedAt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : 'Connecting…'}
+                {props.error ? 'Connection problem' : props.loadedAt ? (props.isLive === false ? 'Updated ' : 'Live · updated ') + props.loadedAt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : 'Connecting…'}
             </span>
         </div>
     );
 }
 
-export function RankingTable(props: { rows: RankRow[] }) {
+export function RankingTable(props: { rows: RankRow[]; onAthlete?: (a: Athlete) => void }) {
     return (
         <div className="bc-table" role="table" aria-label="Standings">
             <div className="bc-tr bc-thead" role="row">
@@ -29,7 +29,7 @@ export function RankingTable(props: { rows: RankRow[] }) {
             {props.rows.map((r) => (
                 <div className="bc-tr" role="row" key={r.athlete.id}>
                     <span className="bc-td bc-rank">{r.rank}</span>
-                    <span className="bc-td bc-name">{r.athlete.name}</span>
+                    <span className="bc-td bc-name">{props.onAthlete && r.athlete.person_id ? <button type="button" className="bc-link" onClick={() => props.onAthlete!(r.athlete)}>{r.athlete.name}</button> : r.athlete.name}</span>
                     <span className="bc-td bc-num bc-strong">{r.points.toFixed(1)}</span>
                     <span className="bc-td bc-num">{r.tops}</span>
                     <span className="bc-td bc-num">{r.zones}</span>
