@@ -309,3 +309,16 @@ select.bc-input { appearance: auto; }
   }
   .bc-primary-tabs .bc-tab { flex: 1 1 0; min-width: 0; }
 }
+
+/* Class controls stay together on a phone. */
+.bc-judging-section { display: flex; flex-direction: column; gap: 10px; }
+.bc-judging-heading { justify-content: space-between; }
+.bc-judging-code { border-top: 1px solid #2c3140; padding-top: 14px; }
+.bc-manage-list { display: grid; gap: 6px; }
+.bc-manage-row { display: flex; align-items: center; gap: 10px; min-height: 50px; padding: 6px 8px; border: 1px solid #2c3140; border-radius: 10px; box-sizing: border-box; }
+.bc-manage-row span { flex: 1; }
+.bc-manage-row span small { display: block; margin-top: 3px; color: #9aa0ab; }
+.bc-manage-state { color: #aab0c0; text-align: right; }
+.bc-manage-actions { display: grid; gap: 8px; grid-template-columns: 1fr 1fr; }
+.bc-manage-actions .bc-btn { padding-inline: 8px; }
+.bc-manage-toggle { flex: 0 0 88px; padding-inline: 8px; }

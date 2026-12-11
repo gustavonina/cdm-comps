@@ -20,7 +20,7 @@ export type Group = { id: string; name: string };
 export type GroupMember = { group_id: string; person_id: string };
 export const norm = (t: string) => t.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/\s+/g, ' ').trim();
 export type Boulder = { id: string; name: string; image_path: string | null; order_index: number };
-export type Comp = { id: string; name: string; category: string; round: string; is_active: boolean; created_at: string; round_seconds: number; event_id?: string | null; hidden?: boolean; n_athletes?: number; ev_status?: string; ev_hidden?: boolean; ev_season?: number | null };
+export type Comp = { id: string; name: string; category: string; round: string; is_active: boolean; created_at: string; round_seconds: number; event_id?: string | null; hidden?: boolean; n_athletes?: number; n_boulders?: number; ev_status?: string; ev_hidden?: boolean; ev_season?: number | null };
 // Results and competition history never show setup or hidden entries.
 export const isPublicComp = (c: Comp) => !c.hidden && !c.ev_hidden && (!c.event_id || c.ev_status === 'live' || c.ev_status === 'past');
 export const seasonOf = (c: { ev_season?: number | null; created_at: string }) => c.ev_season || new Date(c.created_at).getFullYear();
@@ -70,8 +70,8 @@ const cf = (compId: string) => '&comp_id=eq.' + encodeURIComponent(compId);
 export const db = {
     comps: async () => {
         try {
-            const rows = (await request('comps?select=id,name,category,round,is_active,created_at,round_seconds,event_id,hidden,athletes(count),events(status,hidden,season_year)&order=created_at.asc')) as (Comp & { athletes?: { count: number }[]; events?: { status?: string; hidden?: boolean; season_year?: number | null } | null })[];
-            return rows.map((r) => { const { athletes, events, ...c } = r; return { ...c, n_athletes: athletes && athletes[0] ? athletes[0].count : 0, ev_status: events ? events.status : undefined, ev_hidden: events ? !!events.hidden : false, ev_season: events ? events.season_year || null : null } as Comp; });
+            const rows = (await request('comps?select=id,name,category,round,is_active,created_at,round_seconds,event_id,hidden,athletes(count),class_boulders(count),events(status,hidden,season_year)&order=created_at.asc')) as (Comp & { athletes?: { count: number }[]; class_boulders?: { count: number }[]; events?: { status?: string; hidden?: boolean; season_year?: number | null } | null })[];
+            return rows.map((r) => { const { athletes, class_boulders, events, ...c } = r; return { ...c, n_athletes: athletes && athletes[0] ? athletes[0].count : 0, n_boulders: class_boulders?.[0]?.count, ev_status: events ? events.status : undefined, ev_hidden: events ? !!events.hidden : false, ev_season: events ? events.season_year || null : null } as Comp; });
         } catch {
             try {
                 const rows = (await request('comps?select=id,name,category,round,is_active,created_at,round_seconds,event_id,hidden,athletes(count)&order=created_at.asc')) as (Comp & { athletes?: { count: number }[] })[];
@@ -186,7 +186,11 @@ export const db = {
         const r = await request('results?select=id&limit=1&boulder_id=eq.' + boulderId);
         return Array.isArray(r) && r.length > 0;
     },
-    setEventLive: (ids: string[], on: boolean, pin: string) => request('comps?id=in.(' + ids.join(',') + ')', { method: 'PATCH', body: { is_active: on }, pin }),
+    setClassesOpen: async (eventId: string, ids: string[], open: boolean, pin: string) => {
+        if (!ids.length) return;
+        const rows = await request('comps?select=id&event_id=eq.' + encodeURIComponent(eventId) + '&id=in.(' + ids.join(',') + ')', { method: 'PATCH', body: { is_active: open }, pin, prefer: 'return=representation' }) as { id: string }[];
+        if (rows.length !== ids.length) throw new Error('Not all classes could be updated. Refresh and check their status.');
+    },
     setEventStatus: (eventId: string, status: string, pin: string) => request('events?id=eq.' + eventId, { method: 'PATCH', body: { status }, pin }),
     setEventHidden: (eventId: string, hidden: boolean, pin: string) => request('events?id=eq.' + eventId, { method: 'PATCH', body: { hidden }, pin }),
     updateEvent: async (eventId: string, e: { name: string; round: string; round_seconds: number }, pin: string) => {
