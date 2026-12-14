@@ -1,5 +1,5 @@
 import React from 'react';
-import { Athlete, Boulder, RankRow, Result, cellText, fmtClock } from './api';
+import { Athlete, Boulder, RankRow, Result, boulderTenths, cellText, fmtClock } from './api';
 
 export function Banner(props: { kind: 'error' | 'ok' | 'info'; children: React.ReactNode }) {
     return <div className={'bc-banner bc-banner-' + props.kind} role="status">{props.children}</div>;
@@ -16,27 +16,53 @@ export function LiveHeader(props: { loadedAt: Date | null; error: string; isLive
     );
 }
 
-export function RankingTable(props: { rows: RankRow[]; onAthlete?: (a: Athlete) => void }) {
+export function RankingTable(props: { rows: RankRow[]; onAthlete?: (a: Athlete) => void; advance?: { label: string; ids: Set<string> } }) {
     return (
-        <div className="bc-table" role="table" aria-label="Standings">
+        <div className={"bc-table" + (props.advance ? " bc-table-adv" : "")} role="table" aria-label="Standings">
             <div className="bc-tr bc-thead" role="row">
                 <span className="bc-td bc-rank">#</span>
                 <span className="bc-td bc-name">Athlete</span>
                 <span className="bc-td bc-num">Points</span>
                 <span className="bc-td bc-num">Tops</span>
                 <span className="bc-td bc-num">Zones</span>
+                {props.advance && <span className="bc-td bc-num">{props.advance.label}</span>}
             </div>
             {props.rows.map((r) => (
                 <div className="bc-tr" role="row" key={r.athlete.id}>
-                    <span className="bc-td bc-rank">{r.rank}</span>
-                    <span className="bc-td bc-name">{props.onAthlete && r.athlete.person_id ? <button type="button" className="bc-link" onClick={() => props.onAthlete!(r.athlete)}>{r.athlete.name}</button> : r.athlete.name}</span>
+                    <span className="bc-td bc-rank">{r.athlete.format_dns ? '–' : r.rank}</span>
+                    <span className="bc-td bc-name">{props.onAthlete && r.athlete.person_id ? <button type="button" className="bc-link" onClick={() => props.onAthlete!(r.athlete)}>{r.athlete.name}</button> : r.athlete.name}{r.athlete.format_dns && <small className="bc-standing-note">DNS</small>}</span>
                     <span className="bc-td bc-num bc-strong">{r.points.toFixed(1)}</span>
                     <span className="bc-td bc-num">{r.tops}</span>
                     <span className="bc-td bc-num">{r.zones}</span>
+                    {props.advance && <span className="bc-td bc-num">{props.advance.ids.has(r.athlete.id) ? '✓' : ''}</span>}
                 </div>
             ))}
         </div>
     );
+}
+
+export function CombinedStandings({rows,boulders,results,finished}: {
+    rows: RankRow[]; boulders: Boulder[]; results: Result[]; finished: boolean;
+}) {
+    const marks = new Map(results.map(r=>[r.athlete_id+'|'+r.boulder_id,r]));
+    return <div className="bc-combined-list" role="list" aria-label="Standings">
+        {rows.map(({athlete:a,rank,points})=>{
+            return <div key={a.id} className="bc-combined-athlete" role="listitem">
+                <span className="bc-combined-rank" aria-label={a.format_dns?'Unranked':'Rank '+rank}>{a.format_dns?'–':rank}</span>
+                <div className="bc-combined-name">{a.name}{a.format_dns && <small className="bc-standing-note">DNS</small>}</div>
+                <strong className="bc-combined-total" aria-label={points.toFixed(1)+' total points'}>{a.format_dns?'–':points.toFixed(1)}</strong>
+                {!a.format_dns && boulders.length>0 && <div className="bc-combined-boulders">{boulders.map((b,i)=>{
+                    const r=marks.get(a.id+'|'+b.id);const label=b.name.trim()||'B'+(i+1);
+                    const kind=r?.top?'top':r?.zone?'zone':r||finished?'zero':'pending';
+                    const score=kind==='pending'?'·':(boulderTenths(r)/10).toFixed(1);
+                    const description=!r&&finished?'0.0 points, no result recorded':({top:'Top',zone:'Zone',zero:'No Top or Zone',pending:'Not entered'}[kind])+(r?', '+score+' points':'');
+                    return <div key={b.id} className={'bc-combined-boulder bc-combined-'+kind} title={label+': '+description} role="img" aria-label={label+': '+description}>
+                        <span className="bc-combined-boulder-label">{label}</span><span className="bc-combined-mark" aria-hidden="true"/><span className="bc-combined-score">{score}</span>
+                    </div>;
+                })}</div>}
+            </div>;
+        })}
+    </div>;
 }
 
 export function ResultsGrid(props: {

@@ -4,9 +4,16 @@ const KEY = 'sb_publishable_24oiUrYZLay0FMrT3RS2uA_lBHwdeBd';
 const BUCKET = 'boulder-images';
 export const APP_URL = 'https://gustavonina.github.io/cdm-comps/';
 
-export type Athlete = { id: string; name: string; order_index: number; person_id?: string | null; bib?: number | null; comp_id?: string };
+export type Athlete = { id: string; name: string; order_index: number; person_id?: string | null; bib?: number | null; comp_id?: string; format_dns?: boolean; format_prior_rank?: number | null };
+export type DeleteCompetitionPlan = {status: 'preview' | 'stale' | 'deleted'; token?: string; name: string; live: boolean; rounds: string[]; classes: number; entries: number; boulders: number; scores: number};
 export type BibResetPlan = { status: 'preview' | 'stale'; name: string; round: string; token: string; rows: { id: string; name: string; category: string; old_bib: number | null; new_bib: number }[] };
 export type BibResetResult = BibResetPlan | { status: 'blocked'; reason: string } | { status: 'applied'; changed: number; total: number };
+export type FormatRound = { event_id: string; series_id: string; position: number; advance_to: number | null; separate_groups: boolean; locked: boolean; roster_locked: boolean };
+export type FormatStage = { advance_to: number | null; classes: { category: string; count: number }[] };
+export type AdvanceRow = { id: string; category: string; name: string; rank: number; points: number; bib: number | null; chosen: boolean; has_score: boolean; was_in: boolean };
+export type AdvanceExisting = { source_id: string | null; category: string; name: string; bib: number | null; dns: boolean; entry_id: string };
+export type AdvancePreview = { status: 'preview' | 'stale'; token: string; cutoff: number; target: string; rows: AdvanceRow[]; existing: AdvanceExisting[] };
+export type AdvanceResult = AdvancePreview | { status: 'blocked'; reason: string } | { status: 'applied'; count: number; target: string };
 export type Person = { id: string; name: string; first_name: string; last_name: string };
 export const splitName = (full: string) => { const w = full.trim().split(/\s+/).filter(Boolean); if (w.length < 2) return { first_name: w[0] || '', last_name: '' }; return { first_name: w.slice(0, -1).join(' '), last_name: w[w.length - 1] }; };
 export const joinName = (f: string, l: string) => (f.trim() + ' ' + l.trim()).trim();
@@ -85,9 +92,10 @@ export const db = {
     },
     athletes: async (compId: string) => {
         try {
-            return (await request('athletes?select=id,name,order_index,person_id,bib&order=order_index.asc' + cf(compId))) as Athlete[];
+            return (await request('athletes?select=id,name,order_index,person_id,bib,format_dns,format_prior_rank&order=order_index.asc' + cf(compId))) as Athlete[];
         } catch {
-            return (await request('athletes?select=id,name,order_index,person_id&order=order_index.asc' + cf(compId))) as Athlete[];
+            try { return (await request('athletes?select=id,name,order_index,person_id,bib&order=order_index.asc' + cf(compId))) as Athlete[]; }
+            catch { return (await request('athletes?select=id,name,order_index,person_id&order=order_index.asc' + cf(compId))) as Athlete[]; }
         }
     },
     eventAthletes: async (compIds: string[]) => {
@@ -98,6 +106,15 @@ export const db = {
             return [] as Athlete[];
         }
     },
+    formatRounds: (pin?: string) => request('comp_format_rounds?select=event_id,series_id,position,advance_to,separate_groups,locked,roster_locked&order=position.asc', { pin }) as Promise<FormatRound[]>,
+    createFormat: (p_name: string, p_year: number, p_stages: FormatStage[], p_hidden: boolean, pin: string) => request('rpc/admin_create_comp_format', { method: 'POST', body: { p_name,p_year,p_stages,p_hidden },pin }) as Promise<{ first_id: string; series_id: string }>,
+    setFormatRules: (p_event: string, p_advance: number, p_separate_groups: boolean, pin: string) => request('rpc/admin_set_comp_format_rules', { method: 'POST', body: { p_event,p_advance,p_separate_groups },pin }),
+    advanceFormat: (p_event: string, pin: string, p_expected: string | null = null, p_selected: string[] | null = null) => request('rpc/admin_comp_format_advance', { method: 'POST', body: { p_event,p_expected,p_selected },pin }) as Promise<AdvanceResult>,
+    editLinkedFormat: (p_event: string,p_want_semi: boolean,pin: string) => request('rpc/admin_edit_comp_format',{method:'POST',body:{p_event,p_want_semi},pin}),
+    linkedState: (p_event: string,p_state: string,pin: string) => request('rpc/admin_set_linked_round_state',{method:'POST',body:{p_event,p_state},pin}),
+    linkedClassOpen: (p_class: string,p_open: boolean,pin: string) => request('rpc/admin_set_linked_class_open',{method:'POST',body:{p_class,p_open},pin}),
+    formatDns: (p_athlete: string, p_dns: boolean, pin: string) => request('rpc/admin_set_format_dns', { method: 'POST', body: { p_athlete,p_dns },pin }),
+    publicAdvanced: (p_class: string) => request('rpc/comp_format_advanced', { method: 'POST', body: { p_class } }) as Promise<{ entry_id: string; next_round: string }[]>,
     resetBibs: (event: string, pin: string, expected: string | null = null) => request('rpc/admin_reset_bibs', { method: 'POST', body: { p_event: event, p_expected: expected }, pin }) as Promise<BibResetResult>,
     assignBibs: async (updates: { id: string; bib: number }[], pin: string) => {
         for (const u of updates) await request('athletes?id=eq.' + u.id, { method: 'PATCH', body: { bib: u.bib }, pin });
@@ -151,7 +168,7 @@ export const db = {
         }
         return (await request('boulders?select=id,name,image_path,order_index&order=order_index.asc' + cf(compId))) as Boulder[];
     },
-    createEvent: (e: { name: string; round: string; round_seconds: number; season_year?: number }, pin: string) =>
+    createEvent: (e: { name: string; round: string; round_seconds: number; season_year?: number; hidden?: boolean }, pin: string) =>
         request('events', { method: 'POST', body: e, pin, prefer: 'return=representation' }) as Promise<{ id: string }[]>,
     createClasses: (eventId: string, e: { name: string; round: string; round_seconds: number }, cats: string[], pin: string) =>
         request('comps', { method: 'POST', body: cats.map((category) => ({ ...e, category, is_active: false, event_id: eventId })), pin, prefer: 'return=representation' }) as Promise<Comp[]>,
@@ -208,16 +225,17 @@ export const db = {
         await request('events?id=eq.' + eventId, { method: 'PATCH', body: e, pin });
         await request('comps?event_id=eq.' + eventId, { method: 'PATCH', body: e, pin });
     },
-    deleteEventRows: async (eventId: string, pin: string) => {
-        await request('boulders?event_id=eq.' + eventId, { method: 'DELETE', pin });
-        await request('events?id=eq.' + eventId, { method: 'DELETE', pin });
-    },
+    deleteCompetition: (id: string, legacy: boolean, pin: string, expected: string | null = null, name: string | null = null) => request('rpc/admin_delete_competition',{method:'POST',pin,body:{p_id:id,p_legacy:legacy,p_expected:expected,p_name:name}}) as Promise<DeleteCompetitionPlan>,
     results: (compId: string) => request('results?select=id,comp_id,athlete_id,boulder_id,zone,top,attempts_to_zone,attempts_to_top,updated_at' + cf(compId)) as Promise<Result[]>,
     checkPin: (pin: string) => request('rpc/coach_ok', { method: 'POST', body: {}, pin }) as Promise<boolean>,
     addBoulder: (compId: string, name: string, imagePath: string | null, orderIndex: number, pin: string) =>
         request('boulders', { method: 'POST', body: { name, image_path: imagePath, order_index: orderIndex, comp_id: compId }, pin, prefer: 'return=representation' }) as Promise<Boulder[]>,
     patch: (table: string, id: string, body: unknown, pin: string) => request(`${table}?id=eq.${id}`, { method: 'PATCH', body, pin }),
     remove: (table: string, id: string, pin: string) => request(`${table}?id=eq.${id}`, { method: 'DELETE', pin }),
+    removeAthlete: async (compId: string, athleteId: string, pin: string) => {
+        const removed = await request('athletes?select=id&id=eq.' + encodeURIComponent(athleteId) + cf(compId), { method: 'DELETE', pin, prefer: 'return=representation' });
+        if (!Array.isArray(removed) || removed[0]?.id !== athleteId) throw new Error('The database did not remove this athlete. Refresh the roster and try again.');
+    },
     createComp: (c: { name: string; category: string; round: string; round_seconds: number }, pin: string) =>
         request('comps', { method: 'POST', body: { ...c, is_active: false }, pin, prefer: 'return=representation' }) as Promise<Comp[]>,
     setLive: (id: string, on: boolean, pin: string) => request(`comps?id=eq.${id}`, { method: 'PATCH', body: { is_active: on }, pin }),
@@ -228,14 +246,24 @@ export const db = {
         await request('athletes?comp_id=eq.' + id, { method: 'DELETE', pin });
         await request('comps?id=eq.' + id, { method: 'DELETE', pin });
     },
-    saveResult: (r: Result, auth: { pin: string; judge: boolean }) =>
-        request('results?on_conflict=athlete_id,boulder_id', {
-            method: 'POST',
-            body: { ...r, updated_at: new Date().toISOString() },
-            pin: auth.judge ? undefined : auth.pin,
-            jpin: auth.judge ? auth.pin : undefined,
-            prefer: 'resolution=merge-duplicates',
-        }),
+    saveJudgeScore: async (r: Result, pin: string, baseline?: Result) => {
+        const conflict = 'This score changed elsewhere. Check the latest score before entering it again.';
+        let saved: unknown;
+        const body = { ...r, updated_at: new Date().toISOString() };
+        if (baseline) {
+            const route = 'results?select=id' + cf(r.comp_id || '') + '&athlete_id=eq.' + encodeURIComponent(r.athlete_id)
+                + '&boulder_id=eq.' + encodeURIComponent(r.boulder_id)
+                + '&updated_at=' + (baseline.updated_at ? 'eq.' + encodeURIComponent(baseline.updated_at) : 'is.null');
+            saved = await request(route, { method: 'PATCH', body, jpin: pin, prefer: 'return=representation' });
+        } else {
+            try { saved = await request('results?select=id', { method: 'POST', body, jpin: pin, prefer: 'return=representation' }); }
+            catch (error) {
+                if (error instanceof Error && /duplicate key/i.test(error.message)) throw new Error(conflict);
+                throw error;
+            }
+        }
+        if (!Array.isArray(saved) || saved.length !== 1) throw new Error(conflict);
+    },
     judgeEvents: (code: string) => request('rpc/judge_events_for_code', { method: 'POST', body: { code_in: code } }) as Promise<string[]>,
     getEventJudgeCode: (eid: string, pin: string) => request('rpc/get_event_judge_code', { method: 'POST', body: { eid }, pin }) as Promise<string | null>,
     getShowTimer: () => request('app_settings?select=value&key=eq.show_judge_timer').then((r) => !(Array.isArray(r) && r[0] && r[0].value === 'false')).catch(() => true) as Promise<boolean>,
@@ -337,12 +365,13 @@ export function computeRanking(athletes: Athlete[], results: Result[]): RankRow[
         }
         return { athlete, points: tenths / 10, tenths, tops, zones, attTop, attZone, rank: 0 };
     });
-    // Ties: fewer attempts on tops, then fewer attempts to zones (countback to a previous round is not applied yet).
-    rows.sort((x, y) => y.tenths - x.tenths || x.attTop - y.attTop || x.attZone - y.attZone || x.athlete.order_index - y.athlete.order_index);
+    const prior = (a: Athlete) => a.format_prior_rank ?? Number.MAX_SAFE_INTEGER;
+    rows.sort((x, y) => Number(!!x.athlete.format_dns) - Number(!!y.athlete.format_dns) || y.tenths - x.tenths || prior(x.athlete) - prior(y.athlete) || x.attTop - y.attTop || x.attZone - y.attZone || x.athlete.order_index - y.athlete.order_index);
     let rank = 0;
     let prev = '';
     rows.forEach((r, i) => {
-        const key = `${r.tenths}|${r.attTop}|${r.attZone}`;
+        if (r.athlete.format_dns) return;
+        const key = `${r.tenths}|${prior(r.athlete)}|${r.attTop}|${r.attZone}`;
         if (key !== prev) rank = i + 1;
         prev = key;
         r.rank = rank;
