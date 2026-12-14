@@ -175,6 +175,31 @@ try {
  await page.getByRole('heading',{name:'Standings'}).evaluate(e=>e.parentElement.scrollIntoView({block:'center'}));
  await page.screenshot({path:'/downloads/cdm-zero-finished-preview.png'});
 
+ // A locked source round has both the read-only rules and the Advance card.
+ // React must remove both when switching to a final or leaving Admin.
+ const rules=page.getByRole('heading',{name:'Advancement rules',exact:true});
+ const assertCards=async n=>assert.equal(await rules.count(),n);
+ await tab('Admin').click();
+ for (let visit=0;visit<4;visit++) {
+   await tab('Qualifiers · Past').click();
+   await page.getByText('Top 2 per class, plus anyone tied at the cutoff.',{exact:true}).waitFor();
+   await assertCards(1);
+   assert.equal(await button('Save round rules').count(),0);
+   assert.equal(await page.getByRole('heading',{name:'Advance',exact:true}).count(),1);
+   const placed=await rules.evaluate(h=>h.parentElement.previousElementSibling?.querySelector('h3')?.textContent==='Rounds');
+   assert.equal(placed,true);
+   if (visit===3) { await page.evaluate(()=>window.scrollTo(0,0));await page.screenshot({path:'/downloads/cdm-advancement-locked-fixed.png'}); }
+   if(visit%2===0) {
+     await tab('Final · Setup').click();
+     await page.getByRole('tab',{name:'Final · Setup',selected:true}).waitFor();
+     await assertCards(0);
+   }
+   await tab('Results').click();
+   await page.getByRole('heading',{name:'Standings',exact:true}).waitFor();
+   await assertCards(0);
+   if(visit===3) {await page.evaluate(()=>window.scrollTo(0,0));await page.screenshot({path:'/downloads/cdm-advancement-results-fixed.png'});}
+   if(visit<3) await tab('Admin').click();
+ }
  // Sunsetting a linked round must not change the existing CDM standalone judging workflow.
  const standalone=(await read("insert into events(name,round,round_seconds) values ('CDM standalone sample','Final',240) returning id"))[0].id;
  const one=(await read("insert into comps(event_id,name,category,round,round_seconds) values ($1,'CDM standalone sample','U13 M','Final',240) returning id",[standalone]))[0].id;
